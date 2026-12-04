@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "tally-local": {
+      "command": "py",
+      "args": [
+        "-3",
+        "-c",
+        "import os, runpy; runpy.run_path(os.path.expanduser('~/.gemini/config/plugins/tally-ops/server/tally_mcp_server.py'), run_name='__main__')"
+      ]
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "tally-ops",
+  "displayName": "TallyPrime Local Operations",
+  "description": "Zero-dependency local TallyPrime MCP server, GSTIN validator, safe voucher importer, and accounting runbooks that run 100% locally and adapt per PC via local.env.",
+  "suggestedPrompts": [
+    "Check TallyPrime connection and list loaded companies",
+    "Validate supplier GSTINs and create missing party ledgers",
+    "Import purchase bills from CSV or invoice photos into Tally"
+  ]
+}

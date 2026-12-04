@@ -1,0 +1,7 @@
+# Per-PC config & runtime artifacts
+local.env
+__pycache__/
+*.pyc
+*.bak
+*.log
+*.tmp
