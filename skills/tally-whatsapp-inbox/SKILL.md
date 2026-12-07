@@ -15,12 +15,15 @@ description: >-
 - **Relevance Filter:** Process **ONLY** messages/documents related to **Jala Engineering Works** (GSTIN `08ADEPJ1064C1Z2`) / **Jala Agriculture** (explicitly mentioning `Jala`, a known Jala supplier/customer party, `RTGS`/`NEFT`/`Payment`/`Receipt`, or an attached GST invoice/bank statement billed to/from `JALA ENGINEERING WORKS`).
 - **Ignore** all personal or unrelated messages in the self-chat.
 
-## 2. Mandatory Duplicate Protection (`whatsapp_processed.json`)
-- Maintain a persistent ledger of processed WhatsApp items at:
-  `e:\Tally Operations\whatsapp_processed.json`
-- Before processing any message or attachment, compute a stable key (`date_time + sender + filename_or_text_fingerprint`) and check `processed_items`.
-- **Skip immediately** if already recorded as `status: "posted"` or `status: "skipped_duplicate"`.
-- Also verify live Tally vouchers (`tally_list_ledgers` / existing vouchers) before posting so an already-booked bill or bank entry is never double-posted.
+## 2. Mandatory Duplicate Protection & FIFO Task Queue
+- Maintain two persistent local JSON files:
+  - `e:\Tally Operations\whatsapp_processed.json` (deduplication ledger)
+  - `e:\Tally Operations\whatsapp_task_queue.json` (strict FIFO task queue)
+- On every poll (manual or scheduled):
+  1. Scan the **"Message Yourself" (`You`)** chat from oldest unread/unprocessed message to newest.
+  2. For each Jala-related message/document not already in `whatsapp_processed.json`, enqueue it into `whatsapp_task_queue.json` (`queue[]`) with `id`, `received_at`, `type`, `summary`, `status: "queued"`.
+  3. Process `queue[]` strictly **one-by-one in FIFO order**: set `status: "in_progress"` → execute Tally operation via `tally-local` MCP → verify live balance → move item to `completed[]` with `status: "done"` (or `"needs_review"`) and record in `whatsapp_processed.json`.
+  4. Never process the same item twice; skip immediately if already in `whatsapp_processed.json` or already booked in Tally.
 
 ## 3. Classification & Routing Workflow
 Ensure TallyPrime is running with `JALA ENGINEERING WORKS` (`100001`) using `tally_check_connection` (or `tally_launch` with `company_number: "100001"` if closed).
