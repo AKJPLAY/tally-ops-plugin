@@ -41,7 +41,8 @@ Route each new relevant WhatsApp item by type:
    - Download into `e:\Tally Operations\WhatsApp_Inbox\`.
    - Follow `tally-bank-reconciliation` skill rules: check existing Tally bank vouchers first to skip duplicates, map parties/expenses cleanly, route truly unidentified entries to `Suspense A/c` with full bank narration, post via `tally_post_payment_receipt`, and verify closing balance.
 
-## 4. Safety & Reporting Guardrails
+## 4. Safety, Quote-Reply & Reporting Guardrails
 - Never guess an unknown party or ambiguous amount — route unidentified bank lines to `Suspense A/c` and flag ambiguous invoices/messages as `status: "needs_review"` in `whatsapp_processed.json` for user confirmation.
 - Never alter any invoice that already has an E-Way Bill or IRN.
+- **Mandatory WhatsApp Quote-Reply on Completion:** As soon as any task is completed (or flagged for review), quote-reply (tag) that exact WhatsApp message using `py -3 "e:\Tally Operations\whatsapp_chrome_inbox.py" --reply "<data_id>" "[Tally Bot] ..."` with voucher number, party, amount, and updated closing balance. Always start replies with `[Tally Bot]` so the anti-loop filter ignores them on future polls.
 - After each scan, append every processed/flagged item to `e:\Tally Operations\whatsapp_processed.json` and report a concise summary table (Processed, Skipped Duplicates, Needs Review, Updated Balances).
