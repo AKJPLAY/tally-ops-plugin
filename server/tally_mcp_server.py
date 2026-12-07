@@ -920,7 +920,27 @@ TOOLS_SCHEMA = [
             "required": ["csv_path"],
         },
     },
+    {
+        "name": "tally_extract_bill_local",
+        "description": "Extract text, GSTINs, invoice number, HSN, dates, E-Way Bill, and amounts from a bill photo or PDF 100% locally on CPU (RapidOCR/pdfplumber, zero cloud tokens). If handwritten/low-confidence, also generates a compressed grayscale fallback image to cut Vision tokens by 60-75%.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Absolute path to bill image (.jpg/.png) or PDF"},
+                "prepare_fallback_image": {"type": "boolean", "default": True},
+            },
+            "required": ["file_path"],
+        },
+    },
 ]
+
+def tool_extract_bill_local(file_path: str, prepare_fallback_image: bool = True) -> dict:
+    srv_dir = os.path.dirname(os.path.abspath(__file__))
+    if srv_dir not in sys.path:
+        sys.path.insert(0, srv_dir)
+    import local_bill_ocr
+    return local_bill_ocr.extract_bill_local(file_path, prepare_fallback_image=prepare_fallback_image)
+
 
 TOOL_HANDLERS = {
     "tally_check_connection": lambda args: tool_check_connection(),
@@ -934,6 +954,7 @@ TOOL_HANDLERS = {
     "tally_post_purchase_voucher": lambda args: tool_post_purchase_voucher(**args),
     "tally_post_payment_receipt": lambda args: tool_post_payment_receipt(**args),
     "tally_import_csv_purchases": lambda args: tool_import_csv_purchases(**args),
+    "tally_extract_bill_local": lambda args: tool_extract_bill_local(**args),
 }
 
 
