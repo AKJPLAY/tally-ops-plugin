@@ -1,6 +1,13 @@
-# TallyPrime Local Operations (`tally-ops`) — Antigravity Plugin
+# TallyPrime Local Operations (`tally-ops`) — Antigravity Plugin (v2.0.0)
 
-A portable, zero-dependency Antigravity plugin bundling a local TallyPrime MCP server, GSTIN validator, safe voucher importer, accounting skills, and safety rules.
+A portable, zero-dependency Antigravity plugin bundling a local TallyPrime MCP server, GSTIN validator, 70:30 solar sales & purchase voucher importer, safe Master-ID alter/cancel tools, bank reconciliation & GST audit tools, accounting skills, and safety rules.
+
+## Bundled Local MCP Tools (`tally-local` v2.0.0 — 16 Tools)
+- **Connection & Company:** `tally_check_connection`, `tally_list_data_companies`, `tally_select_company`, `tally_launch`
+- **Validation & Masters:** `tally_validate_gstin`, `tally_list_ledgers` *(fast server-side `CHILDOF` group filter)*, `tally_get_stock_items` *(live `BASEUNITS` check)*, `tally_create_or_update_ledger` *(TallyPrime 7.x `LEDMAILINGDETAILS.LIST` + safe ledger rename)*
+- **Vouchers & Auditing:** `tally_get_voucher_summary`, `tally_get_bank_statement` *(live balance + duplicate detection)*, `tally_get_gst_summary` *(monthly Input vs Output GST audit)*
+- **Posting & Safe Alterations:** `tally_post_purchase_voucher`, `tally_post_sales_voucher` *(70:30 solar composite split + serial numbers + live `MissingQty==0` read-back)*, `tally_post_payment_receipt` *(with duplicate guard)*, `tally_alter_or_cancel_voucher` *(Cancel/Delete/ReassignParty with IRN & E-Way Bill safety lock)*, `tally_import_csv_purchases`
+- Every tool supports an optional `company` override parameter and automatic XML control-char (`&#4;`) sanitization.
 
 ## Syncing Across Multiple PCs (GitHub Private Repo)
 

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies)
+Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.0.0
 Talks directly to TallyPrime XML HTTP Server (default http://127.0.0.1:9000).
-All Tally operations, GSTIN validation, duplicate checks, and CSV/JSON imports
-run 100% locally with zero cloud/Google API calls.
+All Tally operations, GSTIN validation, duplicate checks, 70:30 solar sales
+invoices, safe Master-ID alter/cancel, bank reconciliation, GST audits, and
+CSV/JSON imports run 100% locally with zero cloud/Google API calls.
 """
 
+from collections import defaultdict
 import csv
 import json
 import os
@@ -18,6 +20,9 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
+
+SERVER_VERSION = "2.0.0"
+
 
 def _load_local_env() -> None:
     """Load per-PC overrides from ../local.env (git-ignored) if present."""
@@ -41,7 +46,7 @@ _load_local_env()
 TALLY_URL = os.environ.get("TALLY_URL", "http://127.0.0.1:9000")
 TALLY_EXE = os.environ.get("TALLY_EXE", r"C:\Program Files\TallyPrime\tally.exe")
 TALLY_INI = os.environ.get("TALLY_INI", r"C:\Program Files\TallyPrime\tally.ini")
-DEFAULT_TIMEOUT = int(os.environ.get("TALLY_TIMEOUT", "20"))
+DEFAULT_TIMEOUT = int(os.environ.get("TALLY_TIMEOUT", "25"))
 SELECTED_COMPANY = os.environ.get("TALLY_COMPANY", "").strip()
 
 STATE_CODES = {
@@ -65,6 +70,13 @@ STATE_CODES = {
 # Low-level Tally HTTP & XML Helpers
 # ---------------------------------------------------------------------------
 
+def sanitize_tally_xml(xml_text: str) -> str:
+    """Strip invalid XML 1.0 control bytes and numeric entities like &#4;."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", xml_text)
+    cleaned = re.sub(r"&#0*(?:[0-8]|1[12]|1[4-9]|2\d|3[01]);", "", cleaned)
+    return cleaned
+
+
 def tally_post(xml_str: str, timeout: int = DEFAULT_TIMEOUT) -> str:
     data = xml_str.encode("utf-8")
     req = urllib.request.Request(
@@ -76,14 +88,11 @@ def tally_post(xml_str: str, timeout: int = DEFAULT_TIMEOUT) -> str:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
-            # TallyPrime responds in UTF-8 or UTF-16; decode safely
             if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
                 text = raw.decode("utf-16", errors="replace")
             else:
                 text = raw.decode("utf-8", errors="replace")
-            # Strip invalid XML control chars like &#4; if raw byte 0x04 appears
-            text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
-            return text
+            return sanitize_tally_xml(text)
     except urllib.error.URLError as e:
         raise RuntimeError(f"TallyPrime not reachable at {TALLY_URL}: {e}")
     except TimeoutError:
@@ -94,9 +103,7 @@ def tally_post(xml_str: str, timeout: int = DEFAULT_TIMEOUT) -> str:
 
 
 def parse_xml_safe(xml_text: str) -> ET.Element:
-    # Remove numeric entity &#4; which is invalid in XML 1.0 parsers
-    cleaned = re.sub(r"&#0*4;", "", xml_text)
-    return ET.fromstring(cleaned)
+    return ET.fromstring(sanitize_tally_xml(xml_text))
 
 
 def parse_import_result(xml_text: str) -> dict:
@@ -105,7 +112,11 @@ def parse_import_result(xml_text: str) -> dict:
     except ET.ParseError:
         return {"raw": xml_text}
     res = {}
-    for tag in ("CREATED", "ALTERED", "DELETED", "COMBINED", "IGNORED", "ERRORS", "EXCEPTIONS", "LINEERROR"):
+    for tag in (
+        "CREATED", "ALTERED", "DELETED", "CANCELLED",
+        "COMBINED", "IGNORED", "ERRORS", "EXCEPTIONS",
+        "LINEERROR", "LASTVCHID",
+    ):
         el = root.find(f".//{tag}")
         if el is not None and el.text is not None:
             val = el.text.strip()
@@ -132,6 +143,20 @@ def norm_date(date_str: str) -> str:
             y += 2000
         return f"{y:04d}{mo:02d}{d:02d}"
     raise ValueError(f"Invalid date format '{date_str}'. Use YYYY-MM-DD or YYYYMMDD.")
+
+
+def _sv_company_tag(company: str = "") -> str:
+    """Return <SVCURRENTCOMPANY> tag using explicit company override or SELECTED_COMPANY."""
+    target = (company or "").strip() or SELECTED_COMPANY
+    if target:
+        return f"<SVCURRENTCOMPANY>{xml_escape(target)}</SVCURRENTCOMPANY>"
+    return ""
+
+
+def _import_request_desc(report_name: str, company: str = "") -> str:
+    sv = _sv_company_tag(company)
+    sv_block = f"<STATICVARIABLES>{sv}</STATICVARIABLES>" if sv else ""
+    return f"<REQUESTDESC><REPORTNAME>{xml_escape(report_name)}</REPORTNAME>{sv_block}</REQUESTDESC>"
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +190,7 @@ def validate_gstin(gstin: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Tally Tool Implementations
+# Tally Company / Connection / Launch Tools
 # ---------------------------------------------------------------------------
 
 def _read_tally_ini() -> dict:
@@ -216,13 +241,6 @@ def _update_tally_ini_load(company_number: str) -> dict:
     return {"ini_updated": True, "load_code": code, "backup_path": bak_path}
 
 
-def _sv_company_tag() -> str:
-    """Return <SVCURRENTCOMPANY> tag only when SELECTED_COMPANY is explicitly set."""
-    if SELECTED_COMPANY:
-        return f"<SVCURRENTCOMPANY>{xml_escape(SELECTED_COMPANY)}</SVCURRENTCOMPANY>"
-    return ""
-
-
 def tool_list_data_companies() -> dict:
     ini = _read_tally_ini()
     disk_folders = []
@@ -266,7 +284,6 @@ def tool_select_company(
     target_name = company_name.strip()
     target_num = re.sub(r"\D", "", str(company_number or ""))
 
-    # Resolve missing name or number from live loaded companies
     for c in live_loaded:
         if target_name and c["name"].lower() == target_name.lower():
             target_name = c["name"]
@@ -309,7 +326,6 @@ def tool_launch(company_number: str = "", wait_seconds: int = 15) -> dict:
     if company_number:
         ini_res = _update_tally_ini_load(company_number)
 
-    # Check if already running & connected
     try:
         status = tool_check_connection()
         return {
@@ -324,7 +340,6 @@ def tool_launch(company_number: str = "", wait_seconds: int = 15) -> dict:
     if not os.path.exists(TALLY_EXE):
         raise FileNotFoundError(f"TallyPrime executable not found at {TALLY_EXE}")
 
-    # Launch detached in current desktop session
     try:
         os.startfile(TALLY_EXE)
     except Exception:
@@ -395,20 +410,37 @@ def tool_check_connection() -> dict:
         })
     return {
         "connected": True,
+        "server_version": SERVER_VERSION,
         "tally_url": TALLY_URL,
+        "selected_mcp_company": SELECTED_COMPANY,
         "active_company": active,
         "loaded_companies": companies,
     }
 
 
-def tool_list_ledgers(group: str = "", search: str = "", include_zero: bool = True) -> dict:
-    xml = """<ENVELOPE>
+# ---------------------------------------------------------------------------
+# Master & Query Tools (Ledgers, Stock Items, Bank Statement, GST Audit)
+# ---------------------------------------------------------------------------
+
+def tool_list_ledgers(
+    group: str = "",
+    search: str = "",
+    include_zero: bool = True,
+    company: str = "",
+) -> dict:
+    grp_clean = (group or "").strip()
+    childof_xml = ""
+    if grp_clean:
+        childof_xml = f"<CHILDOF>{xml_escape(grp_clean)}</CHILDOF><BELONGSTO>Yes</BELONGSTO>"
+
+    xml = f"""<ENVELOPE>
   <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>LedList</ID></HEADER>
   <BODY><DESC>
-    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}</STATICVARIABLES>
     <TDL><TDLMESSAGE>
       <COLLECTION NAME="LedList">
         <TYPE>Ledger</TYPE>
+        {childof_xml}
         <FETCH>Name, Parent, OpeningBalance, ClosingBalance, IncomeTaxNumber, LedgerMobile, Email, LedGSTRegDetails.GSTIN</FETCH>
       </COLLECTION>
     </TDLMESSAGE></TDL>
@@ -416,14 +448,13 @@ def tool_list_ledgers(group: str = "", search: str = "", include_zero: bool = Tr
 </ENVELOPE>"""
     resp = tally_post(xml, timeout=25)
     root = parse_xml_safe(resp)
-    group_l = group.strip().lower()
-    search_l = search.strip().lower()
+    search_l = (search or "").strip().lower()
     ledgers = []
     for el in root.findall(".//LEDGER"):
-        name = el.attrib.get("NAME") or (el.findtext("NAME") or "").strip()
-        parent = (el.findtext("PARENT") or "").strip()
-        if group_l and group_l not in parent.lower():
+        name = (el.attrib.get("NAME") or (el.findtext("NAME") or "")).strip()
+        if not name:
             continue
+        parent = (el.findtext("PARENT") or "").strip()
         if search_l and search_l not in name.lower():
             continue
         op_raw = (el.findtext("OPENINGBALANCE") or "0").strip()
@@ -451,18 +482,59 @@ def tool_list_ledgers(group: str = "", search: str = "", include_zero: bool = Tr
             "mobile": (el.findtext("LEDGERMOBILE") or "").strip(),
             "email": (el.findtext("EMAIL") or "").strip(),
         })
-    return {"count": len(ledgers), "ledgers": ledgers}
+    return {"company": company or SELECTED_COMPANY or "(active)", "count": len(ledgers), "ledgers": ledgers}
 
 
-def tool_get_voucher_summary() -> dict:
-    xml = """<ENVELOPE>
+def tool_get_stock_items(search: str = "", company: str = "") -> dict:
+    """Fetch live StockItem BASEUNITS and closing qty; flags 'Not Applicable' units."""
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>StockList</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}</STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="StockList">
+        <TYPE>StockItem</TYPE>
+        <FETCH>Name, Parent, BaseUnits, ClosingBalance</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    resp = tally_post(xml, timeout=25)
+    root = parse_xml_safe(resp)
+    search_l = (search or "").strip().lower()
+    items = []
+    for el in root.findall(".//STOCKITEM"):
+        name = (el.attrib.get("NAME") or (el.findtext("NAME") or "")).strip()
+        if not name:
+            continue
+        if search_l and search_l not in name.lower():
+            continue
+        unit = (el.findtext("BASEUNITS") or "").strip()
+        is_valid_unit = bool(unit) and "not applicable" not in unit.lower()
+        items.append({
+            "name": name,
+            "group": (el.findtext("PARENT") or "").strip(),
+            "base_unit": unit,
+            "unit_valid": is_valid_unit,
+            "closing_qty": (el.findtext("CLOSINGBALANCE") or "").strip(),
+        })
+    return {"company": company or SELECTED_COMPANY or "(active)", "count": len(items), "items": items}
+
+
+def tool_get_voucher_summary(company: str = "", from_date: str = "", to_date: str = "") -> dict:
+    dt_tags = ""
+    if from_date:
+        dt_tags += f"<SVFROMDATE>{norm_date(from_date)}</SVFROMDATE>"
+    if to_date:
+        dt_tags += f"<SVTODATE>{norm_date(to_date)}</SVTODATE>"
+    xml = f"""<ENVELOPE>
   <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>VchSum</ID></HEADER>
   <BODY><DESC>
-    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}{dt_tags}</STATICVARIABLES>
     <TDL><TDLMESSAGE>
       <COLLECTION NAME="VchSum">
         <TYPE>Voucher</TYPE>
-        <FETCH>VoucherTypeName, Date, Reference, PartyLedgerName</FETCH>
+        <FETCH>VoucherTypeName, Date, IsCancelled</FETCH>
       </COLLECTION>
     </TDLMESSAGE></TDL>
   </DESC></BODY>
@@ -470,18 +542,225 @@ def tool_get_voucher_summary() -> dict:
     resp = tally_post(xml, timeout=25)
     root = parse_xml_safe(resp)
     by_type = {}
+    cancelled = 0
     total = 0
     for v in root.findall(".//COLLECTION/VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            cancelled += 1
+            continue
         vt = (v.findtext("VOUCHERTYPENAME") or "Unknown").strip()
         by_type[vt] = by_type.get(vt, 0) + 1
         total += 1
-    return {"total_vouchers": total, "by_type": by_type}
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "total_active_vouchers": total,
+        "cancelled_vouchers": cancelled,
+        "by_type": by_type,
+    }
 
+
+def tool_get_bank_statement(
+    bank_ledger: str,
+    from_date: str,
+    to_date: str,
+    company: str = "",
+) -> dict:
+    """Fetch live bank closing balance and all vouchers touching bank_ledger in date range."""
+    fd = norm_date(from_date)
+    td = norm_date(to_date)
+    bank_l = bank_ledger.strip().lower()
+
+    # 1. Live Closing Balance of bank_ledger
+    led_res = tool_list_ledgers(group="Bank Accounts", company=company)
+    bank_cb = None
+    bank_drcr = ""
+    exact_bank_name = bank_ledger.strip()
+    for l in led_res["ledgers"]:
+        if l["name"].strip().lower() == bank_l:
+            bank_cb = abs(l["closing_balance"])
+            bank_drcr = l["closing_drcr"]
+            exact_bank_name = l["name"]
+            break
+
+    # 2. Vouchers in date range
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>BankVch</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{fd}</SVFROMDATE>
+      <SVTODATE>{td}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="BankVch">
+        <TYPE>Voucher</TYPE>
+        <FETCH>MasterID, Date, VoucherTypeName, VoucherNumber, IsCancelled, Narration, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=25))
+    txns = []
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        dt = (v.findtext("DATE") or "").strip()
+        if dt < fd or dt > td:
+            continue
+        ents = [
+            ((e.findtext("LEDGERNAME") or "").strip(), float(e.findtext("AMOUNT") or 0.0))
+            for e in v.findall("ALLLEDGERENTRIES.LIST")
+        ]
+        bank_hits = [amt for name, amt in ents if name.lower() == bank_l]
+        if not bank_hits:
+            continue
+        b_amt = sum(bank_hits)  # Tally: negative = Dr (Receipt into bank), positive = Cr (Payment out)
+        others = [name for name, _ in ents if name.lower() != bank_l]
+        txns.append({
+            "master_id": (v.findtext("MASTERID") or "").strip(),
+            "date": dt,
+            "voucher_type": (v.findtext("VOUCHERTYPENAME") or "").strip(),
+            "voucher_number": (v.findtext("VOUCHERNUMBER") or "").strip(),
+            "party": others[0] if len(others) == 1 else ", ".join(others),
+            "direction": "CR" if b_amt < 0 else "DR",
+            "amount": round(abs(b_amt), 2),
+            "narration": (v.findtext("NARRATION") or "").strip(),
+        })
+    txns.sort(key=lambda x: (x["date"], x["master_id"]))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "bank_ledger": exact_bank_name,
+        "live_closing_balance": bank_cb,
+        "live_closing_drcr": bank_drcr,
+        "from_date": fd,
+        "to_date": td,
+        "count": len(txns),
+        "transactions": txns,
+    }
+
+
+def _classify_gst_head(ledger_name: str) -> str:
+    u = (ledger_name or "").upper().strip()
+    if "ROUND" in u:
+        return ""
+    if "IGST" in u or "INTEGRATED" in u:
+        return "IGST"
+    if "CGST" in u or "CENTRAL TAX" in u:
+        return "CGST"
+    if "SGST" in u or "UTGST" in u or "STATE TAX" in u:
+        return "SGST"
+    return ""
+
+
+def tool_get_gst_summary(
+    from_date: str = "20260401",
+    to_date: str = "20261130",
+    company: str = "",
+) -> dict:
+    """Month-by-month GST Input vs Output audit from live TallyPrime."""
+    fd = norm_date(from_date)
+    td = norm_date(to_date)
+
+    # 1. Opening balances of Duties & Taxes GST ledgers
+    duties = tool_list_ledgers(group="Duties & Taxes", company=company)
+    opening_itc = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0}
+    for l in duties["ledgers"]:
+        head = _classify_gst_head(l["name"])
+        if head:
+            # Tally: negative = Dr (ITC asset), positive = Cr (Liability)
+            opening_itc[head] += -l["opening_balance"]
+
+    # 2. Vouchers in period
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>GstVch</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{fd}</SVFROMDATE>
+      <SVTODATE>{td}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="GstVch">
+        <TYPE>Voucher</TYPE>
+        <FETCH>Date, VoucherTypeName, IsCancelled, IsOptional, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, LedgerEntries.LedgerName, LedgerEntries.Amount</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=30))
+    monthly = defaultdict(lambda: {
+        "purchase_input": {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0},
+        "sales_output": {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0},
+        "other_itc_adj": {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0},
+    })
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        if (v.findtext("ISOPTIONAL") or "").strip().lower() == "yes":
+            continue
+        dt = (v.findtext("DATE") or "").strip()
+        if dt < fd or dt > td:
+            continue
+        ym = dt[:6]
+        vtu = (v.findtext("VOUCHERTYPENAME") or "").strip().upper()
+        entries = v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST")
+        for e in entries:
+            head = _classify_gst_head(e.findtext("LEDGERNAME") or "")
+            if not head:
+                continue
+            amt = float(e.findtext("AMOUNT") or 0.0)
+            if abs(amt) < 0.001:
+                continue
+            if "PURCHASE" in vtu:
+                monthly[ym]["purchase_input"][head] += -amt
+            elif "SALES" in vtu:
+                monthly[ym]["sales_output"][head] += amt
+            else:
+                monthly[ym]["other_itc_adj"][head] += -amt
+
+    rows = []
+    cum = dict(opening_itc)
+    for ym in sorted(monthly.keys()):
+        m = monthly[ym]
+        p_tot = round(sum(m["purchase_input"].values()), 2)
+        s_tot = round(sum(m["sales_output"].values()), 2)
+        o_tot = round(sum(m["other_itc_adj"].values()), 2)
+        for h in ("IGST", "CGST", "SGST"):
+            cum[h] += m["purchase_input"][h] - m["sales_output"][h] + m["other_itc_adj"][h]
+        rows.append({
+            "month": ym,
+            "purchase_input": p_tot,
+            "sales_output": s_tot,
+            "other_itc_adj": o_tot,
+            "month_net_itc": round(p_tot - s_tot + o_tot, 2),
+            "cumulative_itc": {k: round(v, 2) for k, v in cum.items()},
+            "cumulative_total": round(sum(cum.values()), 2),
+        })
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "from_date": fd,
+        "to_date": td,
+        "opening_itc_from_duties": {k: round(v, 2) for k, v in opening_itc.items()},
+        "opening_total": round(sum(opening_itc.values()), 2),
+        "months": rows,
+        "closing_itc": {k: round(v, 2) for k, v in cum.items()},
+        "closing_total": round(sum(cum.values()), 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Write Tools (Ledgers, Purchase, Sales 70:30, Payment/Receipt, Alter/Cancel)
+# ---------------------------------------------------------------------------
 
 def tool_create_or_update_ledger(
     name: str,
     group: str = "Sundry Creditors",
     action: str = "Create",
+    new_name: str = "",
+    mailing_name: str = "",
     gstin: str = "",
     pan: str = "",
     address_lines: list = None,
@@ -493,6 +772,9 @@ def tool_create_or_update_ledger(
     opening_drcr: str = "Cr",
     bill_wise: bool = True,
     gst_applicable: str = "",
+    gst_reg_type: str = "",
+    applicable_from: str = "20250401",
+    company: str = "",
 ) -> dict:
     if not name or not group:
         raise ValueError("Both 'name' and 'group' are required (prevents TallyPrime c0000005 crash).")
@@ -507,16 +789,21 @@ def tool_create_or_update_ledger(
         if not state and gv["state_name"] != "Unknown":
             state = gv["state_name"]
 
-    name_esc = xml_escape(name.strip())
+    old_name_esc = xml_escape(name.strip())
+    final_name = (new_name or "").strip() or name.strip()
+    final_name_esc = xml_escape(final_name)
+    mail_name_esc = xml_escape((mailing_name or "").strip() or final_name)
     grp_esc = xml_escape(group.strip())
-    act = "Alter" if action.strip().lower() == "alter" else "Create"
+    act = "Alter" if (action.strip().lower() == "alter" or (new_name and new_name.strip() != name.strip())) else "Create"
+    app_from = norm_date(applicable_from) if applicable_from else "20250401"
 
     parts = [
-        f'<NAME.LIST TYPE="String"><NAME>{name_esc}</NAME></NAME.LIST>',
+        f'<NAME.LIST TYPE="String"><NAME>{final_name_esc}</NAME></NAME.LIST>',
         f"<PARENT>{grp_esc}</PARENT>",
+        f'<MAILINGNAME.LIST TYPE="String"><MAILINGNAME>{mail_name_esc}</MAILINGNAME></MAILINGNAME.LIST>',
         "<COUNTRYOFRESIDENCE>India</COUNTRYOFRESIDENCE>",
     ]
-    if bill_wise and group.strip() in ("Sundry Creditors", "Sundry Debtors"):
+    if bill_wise:
         parts.append("<ISBILLWISEON>Yes</ISBILLWISEON>")
     if gst_applicable.lower() == "not applicable":
         parts.append("<GSTAPPLICABLE>&#4; Not Applicable</GSTAPPLICABLE>")
@@ -526,17 +813,30 @@ def tool_create_or_update_ledger(
         parts.append(f"<LEDGERMOBILE>{xml_escape(mobile.strip())}</LEDGERMOBILE>")
     if email:
         parts.append(f"<EMAIL>{xml_escape(email.strip())}</EMAIL>")
+    if state:
+        st_esc = xml_escape(state.strip())
+        parts.append(f"<LEDSTATENAME>{st_esc}</LEDSTATENAME>")
+        parts.append(f"<PRIORSTATENAME>{st_esc}</PRIORSTATENAME>")
+    if pincode:
+        parts.append(f"<PINCODE>{xml_escape(str(pincode).strip())}</PINCODE>")
 
     if opening_balance is not None:
         signed = -abs(float(opening_balance)) if opening_drcr.strip().lower() == "dr" else abs(float(opening_balance))
         parts.append(f"<OPENINGBALANCE>{fmt_amt(signed)}</OPENINGBALANCE>")
 
-    if address_lines or state or pincode:
-        addr_xml = "".join(f"<ADDRESS>{xml_escape(str(line).strip())}</ADDRESS>" for line in (address_lines or []) if str(line).strip())
+    addr_xml = "".join(
+        f"<ADDRESS>{xml_escape(str(line).strip())}</ADDRESS>"
+        for line in (address_lines or [])
+        if str(line).strip()
+    )
+    if addr_xml:
+        parts.append(f'<ADDRESS.LIST TYPE="String">{addr_xml}</ADDRESS.LIST>')
+
+    if addr_xml or state or pincode or mailing_name:
         mailing = [
             "<LEDMAILINGDETAILS.LIST>",
-            "<APPLICABLEFROM>20260401</APPLICABLEFROM>",
-            f"<MAILINGNAME>{name_esc}</MAILINGNAME>",
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>",
+            f"<MAILINGNAME>{mail_name_esc}</MAILINGNAME>",
         ]
         if addr_xml:
             mailing.append(f'<ADDRESS.LIST TYPE="String">{addr_xml}</ADDRESS.LIST>')
@@ -548,28 +848,39 @@ def tool_create_or_update_ledger(
         mailing.append("</LEDMAILINGDETAILS.LIST>")
         parts.append("".join(mailing))
 
+    reg_type = (gst_reg_type or "").strip()
     if gstin_clean:
+        reg_type = reg_type or "Regular"
+    if reg_type:
         st_esc = xml_escape(state.strip()) if state else "Rajasthan"
+        parts.append(f"<GSTREGISTRATIONTYPE>{xml_escape(reg_type)}</GSTREGISTRATIONTYPE>")
+        gstin_tag = f"<GSTIN>{gstin_clean}</GSTIN>" if gstin_clean else ""
         parts.append(
             "<LEDGSTREGDETAILS.LIST>"
-            "<APPLICABLEFROM>20260401</APPLICABLEFROM>"
-            "<GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            f"<GSTREGISTRATIONTYPE>{xml_escape(reg_type)}</GSTREGISTRATIONTYPE>"
             f"<STATE>{st_esc}</STATE>"
             f"<PLACEOFSUPPLY>{st_esc}</PLACEOFSUPPLY>"
-            f"<GSTIN>{gstin_clean}</GSTIN>"
+            f"{gstin_tag}"
             "</LEDGSTREGDETAILS.LIST>"
         )
 
     xml = (
         "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
-        "<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>All Masters</REPORTNAME></REQUESTDESC>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('All Masters', company)}"
         "<REQUESTDATA><TALLYMESSAGE xmlns:UDF=\"TallyUDF\">"
-        f'<LEDGER NAME="{name_esc}" ACTION="{act}">'
+        f'<LEDGER NAME="{old_name_esc}" ACTION="{act}">'
         + "".join(parts)
         + "</LEDGER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
     )
     resp = tally_post(xml, timeout=15)
-    return {"ledger": name, "action": act, "result": parse_import_result(resp)}
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "ledger": final_name,
+        "renamed_from": name if final_name != name else "",
+        "action": act,
+        "result": parse_import_result(resp),
+    }
 
 
 def _build_purchase_voucher_xml(
@@ -628,7 +939,6 @@ def _build_purchase_voucher_xml(
             f"<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(-abs(igst_amount))}</AMOUNT></ALLLEDGERENTRIES.LIST>"
         )
     if round_off:
-        # Positive round_off increases party Cr -> Dr Round Off (negative); negative round_off -> Cr Round Off (positive)
         ro_amt = -round_off
         deemed = "Yes" if ro_amt < 0 else "No"
         entries.append(
@@ -650,15 +960,261 @@ def _build_purchase_voucher_xml(
 </TALLYMESSAGE>"""
 
 
-def tool_post_purchase_voucher(**kwargs) -> dict:
+def tool_post_purchase_voucher(company: str = "", **kwargs) -> dict:
     v_xml = _build_purchase_voucher_xml(**kwargs)
     env = (
         "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
-        "<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME></REQUESTDESC>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
         f"<REQUESTDATA>{v_xml}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
     )
     resp = tally_post(env, timeout=15)
-    return {"party": kwargs.get("party_name"), "invoice_no": kwargs.get("invoice_no"), "result": parse_import_result(resp)}
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "party": kwargs.get("party_name"),
+        "invoice_no": kwargs.get("invoice_no"),
+        "result": parse_import_result(resp),
+    }
+
+
+def tool_post_sales_voucher(
+    date: str,
+    party_name: str,
+    voucher_number: str = "",
+    mailing_name: str = "",
+    address_lines: list = None,
+    state: str = "Rajasthan",
+    pincode: str = "",
+    gst_reg_type: str = "Unregistered/Consumer",
+    terms: str = "responsible for 5-year solar service & warranty support",
+    narration: str = "",
+    # Composite 70:30 Solar mode
+    composite_70_30: bool = False,
+    grand_total: float = 0.0,
+    solar_item: str = "",
+    install_item: str = "Solar Items With Installation &Commissioning",
+    serial_numbers: list = None,
+    sales_5_ledger: str = "Sales Local @5%",
+    sales_18_ledger: str = "Sales Local 18%",
+    cgst_2_5_ledger: str = "CGST OUTPUT @2.5%",
+    sgst_2_5_ledger: str = "SGST OUTPUT @2.5%",
+    cgst_9_ledger: str = "CGST OUTPUT @9%",
+    sgst_9_ledger: str = "SGST OUTPUT @9%",
+    round_off_ledger: str = "ROUND OFF",
+    # Custom multi-item mode
+    items: list = None,
+    tax_entries: list = None,
+    round_off: float = 0.0,
+    company: str = "",
+) -> dict:
+    """
+    Post a Sales Invoice in Invoice Voucher View with live BASEUNITS check,
+    Buyer+Consignee details, optional 70:30 solar composite auto-split,
+    serial-number descriptions, and live MissingQty == 0 read-back verification.
+    """
+    dt = norm_date(date)
+
+    # Fetch live StockItem BASEUNITS to enforce MissingQty == 0
+    stock_res = tool_get_stock_items(company=company)
+    unit_map = {it["name"].lower(): it for it in stock_res["items"]}
+
+    inv_lines = []
+    ledger_tax_lines = []
+    ro_val = float(round_off or 0.0)
+
+    if composite_70_30:
+        if not solar_item or grand_total <= 0:
+            raise ValueError("For composite_70_30=True, both 'solar_item' and positive 'grand_total' are required.")
+        taxable_total = float(grand_total) / 1.089
+        tax_70 = round(taxable_total * 0.70, 2)
+        tax_30 = round(taxable_total * 0.30, 2)
+        cgst_25 = round(tax_70 * 0.025, 2)
+        sgst_25 = round(tax_70 * 0.025, 2)
+        cgst_9 = round(tax_30 * 0.09, 2)
+        sgst_9 = round(tax_30 * 0.09, 2)
+        computed_sum = round(tax_70 + tax_30 + cgst_25 + sgst_25 + cgst_9 + sgst_9, 2)
+        ro_val = round(float(grand_total) - computed_sum, 2)
+
+        inv_lines = [
+            {
+                "stock_item": solar_item,
+                "qty": 1,
+                "rate": tax_70,
+                "amount": tax_70,
+                "sales_ledger": sales_5_ledger,
+                "descriptions": list(serial_numbers or []),
+            },
+            {
+                "stock_item": install_item,
+                "qty": 1,
+                "rate": tax_30,
+                "amount": tax_30,
+                "sales_ledger": sales_18_ledger,
+                "descriptions": [],
+            },
+        ]
+        ledger_tax_lines = [
+            {"ledger": cgst_2_5_ledger, "amount": cgst_25},
+            {"ledger": sgst_2_5_ledger, "amount": sgst_25},
+            {"ledger": cgst_9_ledger, "amount": cgst_9},
+            {"ledger": sgst_9_ledger, "amount": sgst_9},
+        ]
+        party_dr_total = round(float(grand_total), 2)
+    else:
+        if not items:
+            raise ValueError("Provide either composite_70_30=True or non-empty 'items' list.")
+        inv_lines = list(items)
+        ledger_tax_lines = list(tax_entries or [])
+        items_sum = sum(float(it["amount"]) for it in inv_lines)
+        taxes_sum = sum(float(tx["amount"]) for tx in ledger_tax_lines)
+        party_dr_total = round(items_sum + taxes_sum + ro_val, 2)
+
+    # Validate BASEUNITS for every stock item before posting
+    inv_xml_parts = []
+    for it in inv_lines:
+        sname = it["stock_item"].strip()
+        live_it = unit_map.get(sname.lower())
+        if not live_it:
+            raise ValueError(f"Stock item '{sname}' not found in TallyPrime.")
+        if not live_it["unit_valid"]:
+            raise ValueError(
+                f"Stock item '{sname}' has invalid BASEUNITS='{live_it['base_unit']}'. "
+                "Create/use a stock item with a valid unit (Set/Nos/Pcs) to prevent MissingQty."
+            )
+        unit = (it.get("unit") or live_it["base_unit"]).strip()
+        qty = float(it.get("qty", 1))
+        amt = round(float(it["amount"]), 2)
+        rate = float(it.get("rate", amt / qty if qty else amt))
+        sales_led = xml_escape(it["sales_ledger"].strip())
+        qty_str = f"{int(qty) if qty.is_integer() else qty} {unit}"
+        descs = [str(d).strip() for d in (it.get("descriptions") or []) if str(d).strip()]
+        desc_xml = ""
+        if descs:
+            desc_xml = '<BASICUSERDESCRIPTION.LIST TYPE="String">' + "".join(
+                f"<BASICUSERDESCRIPTION>{xml_escape(d)}</BASICUSERDESCRIPTION>" for d in descs
+            ) + "</BASICUSERDESCRIPTION.LIST>"
+
+        inv_xml_parts.append(
+            f"""<ALLINVENTORYENTRIES.LIST>
+  {desc_xml}
+  <STOCKITEMNAME>{xml_escape(live_it['name'])}</STOCKITEMNAME>
+  <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+  <RATE>{fmt_amt(rate)}/{xml_escape(unit)}</RATE>
+  <AMOUNT>{fmt_amt(amt)}</AMOUNT>
+  <ACTUALQTY>{xml_escape(qty_str)}</ACTUALQTY>
+  <BILLEDQTY>{xml_escape(qty_str)}</BILLEDQTY>
+  <ACCOUNTINGALLOCATIONS.LIST>
+    <LEDGERNAME>{sales_led}</LEDGERNAME>
+    <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+    <AMOUNT>{fmt_amt(amt)}</AMOUNT>
+  </ACCOUNTINGALLOCATIONS.LIST>
+</ALLINVENTORYENTRIES.LIST>"""
+        )
+
+    party_esc = xml_escape(party_name.strip())
+    mail_esc = xml_escape((mailing_name or "").strip() or party_name.strip())
+    st_esc = xml_escape((state or "Rajasthan").strip())
+    pin_esc = xml_escape(str(pincode or "").strip())
+    reg_esc = xml_escape((gst_reg_type or "Unregistered/Consumer").strip())
+    nar_esc = xml_escape((narration or "").strip())
+    vno_tag = f"<VOUCHERNUMBER>{xml_escape(voucher_number.strip())}</VOUCHERNUMBER>" if voucher_number else ""
+
+    addr_clean = [str(a).strip() for a in (address_lines or []) if str(a).strip()]
+    buyer_addr_xml = (
+        '<ADDRESS.LIST TYPE="String">' + "".join(f"<ADDRESS>{xml_escape(a)}</ADDRESS>" for a in addr_clean) + "</ADDRESS.LIST>"
+        if addr_clean else ""
+    )
+    cons_addr_xml = (
+        '<BASICBUYERADDRESS.LIST TYPE="String">' + "".join(f"<BASICBUYERADDRESS>{xml_escape(a)}</BASICBUYERADDRESS>" for a in addr_clean) + "</BASICBUYERADDRESS.LIST>"
+        if addr_clean else ""
+    )
+    terms_xml = (
+        f'<BASICORDERTERMS.LIST TYPE="String"><BASICORDERTERMS>{xml_escape(terms.strip())}</BASICORDERTERMS></BASICORDERTERMS.LIST>'
+        if (terms or "").strip() else ""
+    )
+
+    led_xml_parts = [
+        f"""<LEDGERENTRIES.LIST>
+  <LEDGERNAME>{party_esc}</LEDGERNAME>
+  <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+  <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+  <AMOUNT>{fmt_amt(-abs(party_dr_total))}</AMOUNT>
+</LEDGERENTRIES.LIST>"""
+    ]
+    for tx in ledger_tax_lines:
+        tamt = round(float(tx["amount"]), 2)
+        if abs(tamt) < 0.001:
+            continue
+        led_xml_parts.append(
+            f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(tx['ledger'].strip())}</LEDGERNAME>"
+            f"<ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(tamt)}</AMOUNT></LEDGERENTRIES.LIST>"
+        )
+    if abs(ro_val) >= 0.005:
+        # Tally Sales Invoice View rule: ROUND OFF always uses ISDEEMEDPOSITIVE=No (even for negative amounts)
+        led_xml_parts.append(
+            f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(round_off_ledger.strip())}</LEDGERNAME>"
+            f"<ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(ro_val)}</AMOUNT></LEDGERENTRIES.LIST>"
+        )
+
+    env = f"""<ENVELOPE>
+<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+<BODY><IMPORTDATA>
+  {_import_request_desc('Vouchers', company)}
+  <REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
+    <VOUCHER VCHTYPE="Sales" ACTION="Create" OBJVIEW="Invoice Voucher View">
+      <DATE>{dt}</DATE>
+      <EFFECTIVEDATE>{dt}</EFFECTIVEDATE>
+      <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
+      {vno_tag}
+      <ISINVOICE>Yes</ISINVOICE>
+      <PARTYLEDGERNAME>{party_esc}</PARTYLEDGERNAME>
+      <PARTYNAME>{mail_esc}</PARTYNAME>
+      <PARTYMAILINGNAME>{mail_esc}</PARTYMAILINGNAME>
+      <BASICBUYERNAME>{mail_esc}</BASICBUYERNAME>
+      <CONSIGNEEMAILINGNAME>{mail_esc}</CONSIGNEEMAILINGNAME>
+      {buyer_addr_xml}
+      {cons_addr_xml}
+      {terms_xml}
+      <STATENAME>{st_esc}</STATENAME>
+      <COUNTRYOFRESIDENCE>India</COUNTRYOFRESIDENCE>
+      <PARTYPINDETAILS>{pin_esc}</PARTYPINDETAILS>
+      <PLACEOFSUPPLY>{st_esc}</PLACEOFSUPPLY>
+      <CONSIGNEESTATENAME>{st_esc}</CONSIGNEESTATENAME>
+      <CONSIGNEECOUNTRYNAME>India</CONSIGNEECOUNTRYNAME>
+      <CONSIGNEEPINCODE>{pin_esc}</CONSIGNEEPINCODE>
+      <GSTREGISTRATIONTYPE>{reg_esc}</GSTREGISTRATIONTYPE>
+      <NARRATION>{nar_esc}</NARRATION>
+      {"".join(led_xml_parts)}
+      {"".join(inv_xml_parts)}
+    </VOUCHER>
+  </TALLYMESSAGE></REQUESTDATA>
+</IMPORTDATA></BODY></ENVELOPE>"""
+    res = parse_import_result(tally_post(env, timeout=20))
+
+    # Live read-back check for MissingQty == 0
+    missing_qty = 0
+    verified_lines = 0
+    if res.get("created") == 1 and res.get("lastvchid"):
+        chk_xml = f"""<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>ChkV</ID></HEADER>
+<BODY><DESC><STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}<SVFROMDATE>{dt}</SVFROMDATE><SVTODATE>{dt}</SVTODATE></STATICVARIABLES>
+<TDL><TDLMESSAGE><COLLECTION NAME="ChkV"><TYPE>Voucher</TYPE><FETCH>MasterID, VoucherNumber, AllInventoryEntries.StockItemName, AllInventoryEntries.ActualQty</FETCH></COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"""
+        for v in parse_xml_safe(tally_post(chk_xml, timeout=15)).findall(".//VOUCHER"):
+            if (v.findtext("MASTERID") or "").strip() == str(res["lastvchid"]):
+                for ie in v.findall("ALLINVENTORYENTRIES.LIST"):
+                    verified_lines += 1
+                    if not (ie.findtext("ACTUALQTY") or "").strip():
+                        missing_qty += 1
+                break
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "party": party_name,
+        "voucher_number": voucher_number,
+        "grand_total": party_dr_total,
+        "round_off": ro_val,
+        "verified_inventory_lines": verified_lines,
+        "missing_qty": missing_qty,
+        "result": res,
+    }
 
 
 def tool_post_payment_receipt(
@@ -669,6 +1225,8 @@ def tool_post_payment_receipt(
     contra_ledger: str = "Bank Account",
     narration: str = "",
     bill_ref: str = "",
+    check_duplicate: bool = True,
+    company: str = "",
 ) -> dict:
     dt = norm_date(date)
     vt = voucher_type.strip().capitalize()
@@ -676,6 +1234,26 @@ def tool_post_payment_receipt(
         raise ValueError("voucher_type must be Payment, Receipt, or Journal")
 
     amt = abs(float(amount))
+
+    # Optional duplicate guard for bank/cash entries (same date + amount + contra + narration/party)
+    if check_duplicate and vt in ("Payment", "Receipt"):
+        try:
+            st = tool_get_bank_statement(contra_ledger, dt, dt, company=company)
+            want_dir = "CR" if vt == "Receipt" else "DR"
+            nar_l = (narration or "").strip().lower()
+            for tx in st["transactions"]:
+                if tx["direction"] == want_dir and abs(tx["amount"] - amt) < 0.01:
+                    if (nar_l and nar_l == tx["narration"].lower()) or (
+                        not nar_l and tx["party"].lower() == party_name.strip().lower()
+                    ):
+                        return {
+                            "skipped_duplicate": True,
+                            "existing_voucher": tx,
+                            "note": "Identical transaction already exists in TallyPrime; skipped to prevent duplicate.",
+                        }
+        except Exception:
+            pass
+
     party_is_dr = (vt in ("Payment", "Journal"))
     p_amt = -amt if party_is_dr else amt
     c_amt = amt if party_is_dr else -amt
@@ -694,7 +1272,7 @@ def tool_post_payment_receipt(
     env = f"""<ENVELOPE>
   <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
   <BODY><IMPORTDATA>
-    <REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME></REQUESTDESC>
+    {_import_request_desc('Vouchers', company)}
     <REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
       <VOUCHER VCHTYPE="{vt}" ACTION="Create" OBJVIEW="Accounting Voucher View">
         <DATE>{dt}</DATE>
@@ -720,10 +1298,164 @@ def tool_post_payment_receipt(
   </IMPORTDATA></BODY>
 </ENVELOPE>"""
     resp = tally_post(env, timeout=15)
-    return {"voucher_type": vt, "party": party_name, "amount": amt, "result": parse_import_result(resp)}
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "voucher_type": vt,
+        "party": party_name,
+        "amount": amt,
+        "result": parse_import_result(resp),
+    }
 
 
-def tool_import_csv_purchases(csv_path: str, batch_size: int = 20, dry_run: bool = False) -> dict:
+def _fetch_voucher_by_master_id(master_id: str, date: str, company: str = "") -> ET.Element:
+    dt = norm_date(date)
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>OneVch</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{dt}</SVFROMDATE>
+      <SVTODATE>{dt}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="OneVch">
+        <TYPE>Voucher</TYPE>
+        <FETCH>*, ALLINVENTORYENTRIES.*, ALLLEDGERENTRIES.*, LEDGERENTRIES.*</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=25))
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("MASTERID") or "").strip() == str(master_id).strip():
+            return v
+    raise ValueError(f"Voucher with Master ID '{master_id}' on date '{dt}' not found.")
+
+
+def tool_alter_or_cancel_voucher(
+    action: str,
+    master_id: str,
+    date: str,
+    voucher_type: str = "",
+    new_party_name: str = "",
+    new_narration: str = "",
+    company: str = "",
+) -> dict:
+    """
+    Safely Cancel, Delete, or ReassignParty on a TallyPrime voucher by Master ID.
+    Automatically blocks changes if an IRN or E-Way Bill number is present,
+    and performs live read-back verification (e.g. ISCANCELLED == Yes).
+    """
+    act = action.strip()
+    if act not in ("Cancel", "Delete", "ReassignParty"):
+        raise ValueError("action must be 'Cancel', 'Delete', or 'ReassignParty'.")
+
+    dt = norm_date(date)
+    live_v = _fetch_voucher_by_master_id(master_id, dt, company=company)
+    vt = voucher_type.strip() or (live_v.findtext("VOUCHERTYPENAME") or "").strip()
+    vno = (live_v.findtext("VOUCHERNUMBER") or "").strip()
+
+    # Safety Guard: Never alter/cancel/delete a voucher with IRN or E-Way Bill
+    irn = (live_v.findtext(".//IRN") or "").strip()
+    ewb = (live_v.findtext(".//EWAYBILLNO") or live_v.findtext(".//BILLNO") or "").strip()
+    if irn or (ewb and len(ewb) >= 12 and ewb.isdigit()):
+        raise RuntimeError(
+            f"SAFETY BLOCK: Voucher #{vno} (MID {master_id}) has IRN='{irn}' / EWB='{ewb}'. "
+            "Never alter, cancel, or delete an invoice with an IRN or E-Way Bill."
+        )
+
+    if act in ("Cancel", "Delete"):
+        env = f"""<ENVELOPE>
+<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+<BODY><IMPORTDATA>
+  {_import_request_desc('Vouchers', company)}
+  <REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
+    <VOUCHER VCHTYPE="{xml_escape(vt)}" ACTION="{act}" DATE="{dt}" TAGNAME="Master ID" TAGVALUE="{xml_escape(str(master_id))}">
+      <DATE>{dt}</DATE>
+      <VOUCHERTYPENAME>{xml_escape(vt)}</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>{xml_escape(vno)}</VOUCHERNUMBER>
+    </VOUCHER>
+  </TALLYMESSAGE></REQUESTDATA>
+</IMPORTDATA></BODY></ENVELOPE>"""
+        res = parse_import_result(tally_post(env, timeout=20))
+        verified = {}
+        if act == "Cancel":
+            chk = _fetch_voucher_by_master_id(master_id, dt, company=company)
+            verified["is_cancelled"] = (chk.findtext("ISCANCELLED") or "").strip()
+        return {
+            "company": company or SELECTED_COMPANY or "(active)",
+            "action": act,
+            "master_id": str(master_id),
+            "voucher_number": vno,
+            "result": res,
+            "verified": verified,
+        }
+
+    # ReassignParty (for Receipt / Payment / Journal — e.g. shifting SUSPENSE -> Customer)
+    if not new_party_name.strip():
+        raise ValueError("new_party_name is required for action='ReassignParty'.")
+    old_party = (live_v.findtext("PARTYLEDGERNAME") or "").strip()
+    entries = live_v.findall("ALLLEDGERENTRIES.LIST")
+    if not entries:
+        raise ValueError("ReassignParty requires accounting voucher ledger entries.")
+
+    nar = (new_narration or "").strip() or (live_v.findtext("NARRATION") or "").strip()
+    new_party_esc = xml_escape(new_party_name.strip())
+    ent_xml = []
+    replaced = False
+    for e in entries:
+        lname = (e.findtext("LEDGERNAME") or "").strip()
+        amt = float(e.findtext("AMOUNT") or 0.0)
+        deemed = (e.findtext("ISDEEMEDPOSITIVE") or ("Yes" if amt < 0 else "No")).strip()
+        is_party = (e.findtext("ISPARTYLEDGER") or "No").strip()
+        if not replaced and (lname.lower() == old_party.lower() or is_party.lower() == "yes"):
+            lname_out = new_party_esc
+            is_party = "Yes"
+            replaced = True
+        else:
+            lname_out = xml_escape(lname)
+        ent_xml.append(
+            f"<ALLLEDGERENTRIES.LIST><LEDGERNAME>{lname_out}</LEDGERNAME>"
+            f"<ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>"
+            f"<ISPARTYLEDGER>{is_party}</ISPARTYLEDGER>"
+            f"<AMOUNT>{fmt_amt(amt)}</AMOUNT></ALLLEDGERENTRIES.LIST>"
+        )
+
+    env = f"""<ENVELOPE>
+<HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+<BODY><IMPORTDATA>
+  {_import_request_desc('Vouchers', company)}
+  <REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">
+    <VOUCHER VCHTYPE="{xml_escape(vt)}" ACTION="Alter" DATE="{dt}" TAGNAME="Master ID" TAGVALUE="{xml_escape(str(master_id))}">
+      <DATE>{dt}</DATE>
+      <EFFECTIVEDATE>{dt}</EFFECTIVEDATE>
+      <VOUCHERTYPENAME>{xml_escape(vt)}</VOUCHERTYPENAME>
+      <VOUCHERNUMBER>{xml_escape(vno)}</VOUCHERNUMBER>
+      <PARTYLEDGERNAME>{new_party_esc}</PARTYLEDGERNAME>
+      <NARRATION>{xml_escape(nar)}</NARRATION>
+      {"".join(ent_xml)}
+    </VOUCHER>
+  </TALLYMESSAGE></REQUESTDATA>
+</IMPORTDATA></BODY></ENVELOPE>"""
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "action": "ReassignParty",
+        "master_id": str(master_id),
+        "voucher_number": vno,
+        "old_party": old_party,
+        "new_party": new_party_name.strip(),
+        "result": res,
+    }
+
+
+def tool_import_csv_purchases(
+    csv_path: str,
+    batch_size: int = 20,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
     """
     100% Local Zero-API Bulk Purchase Importer from CSV.
     Expected columns: date, party_name, invoice_no, taxable_amount, cgst, sgst, igst, round_off, purchase_ledger, narration
@@ -760,7 +1492,7 @@ def tool_import_csv_purchases(csv_path: str, batch_size: int = 20, dry_run: bool
         chunk = v_xmls[i : i + batch_size]
         env = (
             "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
-            "<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME></REQUESTDESC>"
+            f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
             f"<REQUESTDATA>{''.join(chunk)}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
         )
         res = parse_import_result(tally_post(env, timeout=25))
@@ -768,6 +1500,7 @@ def tool_import_csv_purchases(csv_path: str, batch_size: int = 20, dry_run: bool
         total_errors += int(res.get("errors", 0) or 0)
         batch_results.append(res)
     return {
+        "company": company or SELECTED_COMPANY or "(active)",
         "total_rows": len(v_xmls),
         "total_created": total_created,
         "total_errors": total_errors,
@@ -796,9 +1529,9 @@ TOOLS_SCHEMA = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "company_name": {"type": "string", "description": "Exact company name (e.g. JALA ENGINEERING WORKS)"},
-                "company_number": {"type": "string", "description": "Numeric company folder code (e.g. 100001)"},
-                "set_as_default_startup": {"type": "boolean", "default": False, "description": "Update Load= in tally.ini so TallyPrime auto-opens this company on startup"},
+                "company_name": {"type": "string", "description": "Exact company name (e.g. PADMANABH TRADERS)"},
+                "company_number": {"type": "string", "description": "Numeric company folder code (e.g. 100064)"},
+                "set_as_default_startup": {"type": "boolean", "default": False},
             },
             "required": [],
         },
@@ -809,7 +1542,7 @@ TOOLS_SCHEMA = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "company_number": {"type": "string", "description": "Optional numeric company code (e.g. 100001) to auto-load on startup"},
+                "company_number": {"type": "string"},
                 "wait_seconds": {"type": "integer", "default": 15},
             },
             "required": [],
@@ -826,31 +1559,81 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "tally_list_ledgers",
-        "description": "List ledgers in the active TallyPrime company with Opening/Closing balances and GSTINs.",
+        "description": "List ledgers in TallyPrime with Opening/Closing balances and GSTINs. Uses fast server-side CHILDOF group filtering.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "group": {"type": "string", "description": "Optional group filter (e.g. Sundry Creditors)"},
+                "group": {"type": "string", "description": "Optional group filter (e.g. Bank Accounts, Duties & Taxes, Sundry Debtors)"},
                 "search": {"type": "string", "description": "Optional substring filter on ledger name"},
-                "include_zero": {"type": "boolean", "description": "Include zero-balance ledgers (default true)"},
+                "include_zero": {"type": "boolean", "default": True},
+                "company": {"type": "string", "description": "Optional target company name override"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_get_stock_items",
+        "description": "Fetch live StockItem BASEUNITS and closing quantities; flags 'Not Applicable' units so inventory vouchers never have MissingQty.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "search": {"type": "string", "description": "Optional substring filter on stock item name"},
+                "company": {"type": "string", "description": "Optional target company name override"},
             },
             "required": [],
         },
     },
     {
         "name": "tally_get_voucher_summary",
-        "description": "Get total voucher count grouped by voucher type in the active TallyPrime company.",
-        "inputSchema": {"type": "object", "properties": {}, "required": []},
+        "description": "Get active and cancelled voucher counts grouped by voucher type in TallyPrime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string"},
+                "from_date": {"type": "string"},
+                "to_date": {"type": "string"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_get_bank_statement",
+        "description": "Fetch live closing balance of a bank ledger and all non-cancelled vouchers touching it in a date range (for duplicate detection & ₹0.00 reconciliation).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bank_ledger": {"type": "string", "description": "Exact bank ledger name (e.g. ICICI BANK)"},
+                "from_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "to_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "company": {"type": "string"},
+            },
+            "required": ["bank_ledger", "from_date", "to_date"],
+        },
+    },
+    {
+        "name": "tally_get_gst_summary",
+        "description": "Run a live month-by-month GST Input vs Output audit across Duties & Taxes and vouchers in TallyPrime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_date": {"type": "string", "default": "20260401"},
+                "to_date": {"type": "string", "default": "20261130"},
+                "company": {"type": "string"},
+            },
+            "required": [],
+        },
     },
     {
         "name": "tally_create_or_update_ledger",
-        "description": "Safely create or alter a TallyPrime ledger with GSTIN checksum validation and crash-proof XML.",
+        "description": "Safely create, alter, or rename a TallyPrime ledger with TallyPrime 7.x LEDMAILINGDETAILS, GSTIN validation, and crash-proof XML.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "group": {"type": "string", "default": "Sundry Creditors"},
                 "action": {"type": "string", "enum": ["Create", "Alter"], "default": "Create"},
+                "new_name": {"type": "string", "description": "Optional new name to rename an existing ledger"},
+                "mailing_name": {"type": "string", "description": "Optional print/mailing name if different from ledger name"},
                 "gstin": {"type": "string"},
                 "pan": {"type": "string"},
                 "address_lines": {"type": "array", "items": {"type": "string"}},
@@ -862,6 +1645,9 @@ TOOLS_SCHEMA = [
                 "opening_drcr": {"type": "string", "enum": ["Cr", "Dr"], "default": "Cr"},
                 "bill_wise": {"type": "boolean", "default": True},
                 "gst_applicable": {"type": "string"},
+                "gst_reg_type": {"type": "string", "description": "e.g. Regular or Unregistered/Consumer"},
+                "applicable_from": {"type": "string", "default": "20250401"},
+                "company": {"type": "string"},
             },
             "required": ["name", "group"],
         },
@@ -872,7 +1658,7 @@ TOOLS_SCHEMA = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "date": {"type": "string", "description": "YYYY-MM-DD or DD-MM-YYYY"},
+                "date": {"type": "string"},
                 "party_name": {"type": "string"},
                 "invoice_no": {"type": "string"},
                 "taxable_amount": {"type": "number"},
@@ -886,13 +1672,43 @@ TOOLS_SCHEMA = [
                 "igst_ledger": {"type": "string", "default": "Input IGST"},
                 "round_off_ledger": {"type": "string", "default": "Round Off"},
                 "narration": {"type": "string"},
+                "company": {"type": "string"},
             },
             "required": ["date", "party_name", "invoice_no", "taxable_amount"],
         },
     },
     {
+        "name": "tally_post_sales_voucher",
+        "description": "Post a Sales Invoice in Invoice Voucher View with automatic 70:30 solar composite GST split (or custom items), live BASEUNITS check, serial numbers, Buyer+Consignee address, and live MissingQty==0 verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string"},
+                "party_name": {"type": "string"},
+                "voucher_number": {"type": "string"},
+                "mailing_name": {"type": "string"},
+                "address_lines": {"type": "array", "items": {"type": "string"}},
+                "state": {"type": "string", "default": "Rajasthan"},
+                "pincode": {"type": "string"},
+                "gst_reg_type": {"type": "string", "default": "Unregistered/Consumer"},
+                "terms": {"type": "string", "default": "responsible for 5-year solar service & warranty support"},
+                "narration": {"type": "string"},
+                "composite_70_30": {"type": "boolean", "default": False},
+                "grand_total": {"type": "number", "default": 0},
+                "solar_item": {"type": "string", "description": "e.g. 6 KW ON GRID SOLAR SYSTEM"},
+                "install_item": {"type": "string", "default": "Solar Items With Installation &Commissioning"},
+                "serial_numbers": {"type": "array", "items": {"type": "string"}},
+                "items": {"type": "array", "items": {"type": "object"}},
+                "tax_entries": {"type": "array", "items": {"type": "object"}},
+                "round_off": {"type": "number", "default": 0},
+                "company": {"type": "string"},
+            },
+            "required": ["date", "party_name"],
+        },
+    },
+    {
         "name": "tally_post_payment_receipt",
-        "description": "Post a Payment, Receipt, or Journal voucher into TallyPrime.",
+        "description": "Post a Payment, Receipt, or Journal voucher into TallyPrime with built-in duplicate guard.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -903,8 +1719,27 @@ TOOLS_SCHEMA = [
                 "contra_ledger": {"type": "string", "default": "Bank Account"},
                 "narration": {"type": "string"},
                 "bill_ref": {"type": "string"},
+                "check_duplicate": {"type": "boolean", "default": True},
+                "company": {"type": "string"},
             },
             "required": ["date", "party_name", "amount"],
+        },
+    },
+    {
+        "name": "tally_alter_or_cancel_voucher",
+        "description": "Safely Cancel, Delete, or ReassignParty (e.g. Suspense -> Customer) on a voucher by Master ID + Date, with IRN/E-Way-Bill safety lock and live read-back verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["Cancel", "Delete", "ReassignParty"]},
+                "master_id": {"type": "string"},
+                "date": {"type": "string"},
+                "voucher_type": {"type": "string"},
+                "new_party_name": {"type": "string"},
+                "new_narration": {"type": "string"},
+                "company": {"type": "string"},
+            },
+            "required": ["action", "master_id", "date"],
         },
     },
     {
@@ -916,6 +1751,7 @@ TOOLS_SCHEMA = [
                 "csv_path": {"type": "string"},
                 "batch_size": {"type": "integer", "default": 20},
                 "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
             },
             "required": ["csv_path"],
         },
@@ -949,10 +1785,15 @@ TOOL_HANDLERS = {
     "tally_launch": lambda args: tool_launch(**args),
     "tally_validate_gstin": lambda args: validate_gstin(args["gstin"]),
     "tally_list_ledgers": lambda args: tool_list_ledgers(**args),
-    "tally_get_voucher_summary": lambda args: tool_get_voucher_summary(),
+    "tally_get_stock_items": lambda args: tool_get_stock_items(**args),
+    "tally_get_voucher_summary": lambda args: tool_get_voucher_summary(**args),
+    "tally_get_bank_statement": lambda args: tool_get_bank_statement(**args),
+    "tally_get_gst_summary": lambda args: tool_get_gst_summary(**args),
     "tally_create_or_update_ledger": lambda args: tool_create_or_update_ledger(**args),
     "tally_post_purchase_voucher": lambda args: tool_post_purchase_voucher(**args),
+    "tally_post_sales_voucher": lambda args: tool_post_sales_voucher(**args),
     "tally_post_payment_receipt": lambda args: tool_post_payment_receipt(**args),
+    "tally_alter_or_cancel_voucher": lambda args: tool_alter_or_cancel_voucher(**args),
     "tally_import_csv_purchases": lambda args: tool_import_csv_purchases(**args),
     "tally_extract_bill_local": lambda args: tool_extract_bill_local(**args),
 }
@@ -985,7 +1826,7 @@ def run_mcp_stdio() -> None:
                 "result": {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "tally-local", "version": "1.0.0"},
+                    "serverInfo": {"name": "tally-local", "version": SERVER_VERSION},
                 },
             })
         elif method == "notifications/initialized":
@@ -1057,8 +1898,15 @@ def run_cli(argv: list) -> None:
     elif cmd == "ledgers":
         grp = argv[1] if len(argv) >= 2 else ""
         print(json.dumps(tool_list_ledgers(group=grp), indent=2))
+    elif cmd == "stock":
+        q = argv[1] if len(argv) >= 2 else ""
+        print(json.dumps(tool_get_stock_items(search=q), indent=2))
+    elif cmd == "gst":
+        fd = argv[1] if len(argv) >= 2 else "20260401"
+        td = argv[2] if len(argv) >= 3 else "20261130"
+        print(json.dumps(tool_get_gst_summary(from_date=fd, to_date=td), indent=2))
     else:
-        print("Usage: python tally_mcp_server.py --cli [status|companies|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|validate-gstin <GSTIN>]")
+        print("Usage: python tally_mcp_server.py --cli [status|companies|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|stock [search]|gst [from] [to]|validate-gstin <GSTIN>]")
 
 
 if __name__ == "__main__":
