@@ -1045,8 +1045,7 @@ def tool_post_sales_voucher(
             },
             {
                 "stock_item": install_item,
-                "qty": 1,
-                "rate": tax_30,
+                "qty": None,
                 "amount": tax_30,
                 "sales_ledger": sales_18_ledger,
                 "descriptions": [],
@@ -1075,17 +1074,15 @@ def tool_post_sales_voucher(
         live_it = unit_map.get(sname.lower())
         if not live_it:
             raise ValueError(f"Stock item '{sname}' not found in TallyPrime.")
-        if not live_it["unit_valid"]:
+        raw_qty = it.get("qty", 1)
+        no_qty = (raw_qty is None or float(raw_qty) == 0.0)
+        if not no_qty and not live_it["unit_valid"]:
             raise ValueError(
                 f"Stock item '{sname}' has invalid BASEUNITS='{live_it['base_unit']}'. "
                 "Create/use a stock item with a valid unit (Set/Nos/Pcs) to prevent MissingQty."
             )
-        unit = (it.get("unit") or live_it["base_unit"]).strip()
-        qty = float(it.get("qty", 1))
         amt = round(float(it["amount"]), 2)
-        rate = float(it.get("rate", amt / qty if qty else amt))
         sales_led = xml_escape(it["sales_ledger"].strip())
-        qty_str = f"{int(qty) if qty.is_integer() else qty} {unit}"
         descs = [str(d).strip() for d in (it.get("descriptions") or []) if str(d).strip()]
         desc_xml = ""
         if descs:
@@ -1093,15 +1090,26 @@ def tool_post_sales_voucher(
                 f"<BASICUSERDESCRIPTION>{xml_escape(d)}</BASICUSERDESCRIPTION>" for d in descs
             ) + "</BASICUSERDESCRIPTION.LIST>"
 
+        if no_qty:
+            qty_rate_xml = ""
+        else:
+            unit = (it.get("unit") or live_it["base_unit"]).strip()
+            qty = float(raw_qty)
+            rate = float(it.get("rate", amt / qty if qty else amt))
+            qty_str = f"{int(qty) if qty.is_integer() else qty} {unit}"
+            qty_rate_xml = (
+                f"<RATE>{fmt_amt(rate)}/{xml_escape(unit)}</RATE>\n"
+                f"  <ACTUALQTY>{xml_escape(qty_str)}</ACTUALQTY>\n"
+                f"  <BILLEDQTY>{xml_escape(qty_str)}</BILLEDQTY>"
+            )
+
         inv_xml_parts.append(
             f"""<ALLINVENTORYENTRIES.LIST>
   {desc_xml}
   <STOCKITEMNAME>{xml_escape(live_it['name'])}</STOCKITEMNAME>
   <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-  <RATE>{fmt_amt(rate)}/{xml_escape(unit)}</RATE>
+  {qty_rate_xml}
   <AMOUNT>{fmt_amt(amt)}</AMOUNT>
-  <ACTUALQTY>{xml_escape(qty_str)}</ACTUALQTY>
-  <BILLEDQTY>{xml_escape(qty_str)}</BILLEDQTY>
   <ACCOUNTINGALLOCATIONS.LIST>
     <LEDGERNAME>{sales_led}</LEDGERNAME>
     <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
@@ -1191,6 +1199,11 @@ def tool_post_sales_voucher(
     res = parse_import_result(tally_post(env, timeout=20))
 
     # Live read-back check for MissingQty == 0
+    expected_qty_items = {
+        it["stock_item"].strip().lower()
+        for it in inv_lines
+        if it.get("qty", 1) is not None and float(it.get("qty", 1)) != 0.0
+    }
     missing_qty = 0
     verified_lines = 0
     if res.get("created") == 1 and res.get("lastvchid"):
@@ -1201,7 +1214,8 @@ def tool_post_sales_voucher(
             if (v.findtext("MASTERID") or "").strip() == str(res["lastvchid"]):
                 for ie in v.findall("ALLINVENTORYENTRIES.LIST"):
                     verified_lines += 1
-                    if not (ie.findtext("ACTUALQTY") or "").strip():
+                    sn = (ie.findtext("STOCKITEMNAME") or "").strip().lower()
+                    if sn in expected_qty_items and not (ie.findtext("ACTUALQTY") or "").strip():
                         missing_qty += 1
                 break
 

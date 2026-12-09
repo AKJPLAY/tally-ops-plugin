@@ -4,7 +4,7 @@
 - Keep cloud AI / Vision API usage strictly to reading unstructured photos or handwritten pages; run all GSTIN checksums, CSV/JSON imports, and Tally HTTP calls 100% locally.
 - Never omit `<NAME.LIST>` or `<PARENT>` when altering a TallyPrime ledger (`ACTION="Alter"`), as omitting them triggers TallyPrime `Software Exception c0000005`.
 - When altering or deleting a TallyPrime voucher (`ACTION="Alter"` / `ACTION="Delete"`), always include `DATE="{YYYYMMDD}" TAGNAME="Master ID" TAGVALUE="{mid}"`, preserve all `<BASICUSERDESCRIPTION.LIST>` item descriptions verbatim (`<FETCH>*, ALLINVENTORYENTRIES.*</FETCH>`), and always set `<ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>` on `ROUND OFF` in Sales Invoice View (even for negative amounts).
-- Always fetch live `BASEUNITS` before posting inventory vouchers (never map to `Not Applicable`) and verify `MissingQty == 0` via live read-back.
+- Always fetch live `BASEUNITS` before posting inventory vouchers (never map to `Not Applicable`) and verify `MissingQty == 0` via live read-back — **exception:** on `Solar Items With Installation &Commissioning` (the 30% @ 18% installation/service line in 70:30 solar composite invoices), NEVER put quantity or rate; post ONLY `<AMOUNT>`.
 - Never alter any invoice that already has an E-Way Bill or IRN generated.
 - Take cold Tally data backups only before bulk alterations/deletions or month-end/GST filing — not after routine daily bank entries.
 - Always validate 15-character Indian GSTINs with Modulo-36 checksum (`tally_validate_gstin`) before creating or updating party ledgers.
