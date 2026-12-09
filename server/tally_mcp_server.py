@@ -1321,7 +1321,7 @@ def _fetch_voucher_by_master_id(master_id: str, date: str, company: str = "") ->
     <TDL><TDLMESSAGE>
       <COLLECTION NAME="OneVch">
         <TYPE>Voucher</TYPE>
-        <FETCH>*, ALLINVENTORYENTRIES.*, ALLLEDGERENTRIES.*, LEDGERENTRIES.*</FETCH>
+        <FETCH>MasterID, Date, VoucherTypeName, VoucherNumber, PartyLedgerName, Narration, IsCancelled, IRN, EWayBillNo, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive, AllLedgerEntries.IsPartyLedger</FETCH>
       </COLLECTION>
     </TDLMESSAGE></TDL>
   </DESC></BODY>
