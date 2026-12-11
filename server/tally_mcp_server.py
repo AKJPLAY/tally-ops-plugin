@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.4.0"
 
 
 def _load_local_env() -> None:
@@ -62,6 +62,8 @@ MUTATING_TOOLS = {
     "tally_backup_company",
     "tally_create_or_update_ledger",
     "tally_create_or_update_stock_item",
+    "tally_create_or_update_gst_classification",
+    "tally_create_or_update_stock_group",
     "tally_post_purchase_voucher",
     "tally_post_sales_voucher",
     "tally_post_payment_receipt",
@@ -1649,6 +1651,7 @@ def tool_create_or_update_ledger(
     pan: str = "",
     address_lines: list = None,
     state: str = "",
+    country: str = "India",
     pincode: str = "",
     mobile: str = "",
     email: str = "",
@@ -1657,6 +1660,7 @@ def tool_create_or_update_ledger(
     bill_wise: bool = True,
     gst_applicable: str = "",
     gst_reg_type: str = "",
+    gst_duty_head: str = "",
     applicable_from: str = "20250401",
     company: str = "",
 ) -> dict:
@@ -1672,6 +1676,11 @@ def tool_create_or_update_ledger(
             pan = gv["pan"]
         if not state and gv["state_name"] != "Unknown":
             state = gv["state_name"]
+        elif state and gv["state_name"] != "Unknown" and state.strip().lower() != gv["state_name"].lower():
+            raise ValueError(
+                f"State '{state}' does not match GSTIN '{gstin_clean}' state '{gv['state_name']}' "
+                "(code {0}). Fix state or GSTIN to prevent GST Uncertain Transactions.".format(gv["state_code"])
+            )
 
     old_name_esc = xml_escape(name.strip())
     final_name = (new_name or "").strip() or name.strip()
@@ -1685,10 +1694,23 @@ def tool_create_or_update_ledger(
         f'<NAME.LIST TYPE="String"><NAME>{final_name_esc}</NAME></NAME.LIST>',
         f"<PARENT>{grp_esc}</PARENT>",
         f'<MAILINGNAME.LIST TYPE="String"><MAILINGNAME>{mail_name_esc}</MAILINGNAME></MAILINGNAME.LIST>',
-        "<COUNTRYOFRESIDENCE>India</COUNTRYOFRESIDENCE>",
+        f"<COUNTRYOFRESIDENCE>{xml_escape((country or 'India').strip())}</COUNTRYOFRESIDENCE>",
     ]
     if bill_wise:
         parts.append("<ISBILLWISEON>Yes</ISBILLWISEON>")
+    if gst_duty_head.strip() or group.strip().lower() == "duties & taxes":
+        dh = (gst_duty_head or "").strip()
+        if not dh:
+            nl = final_name.lower()
+            if "igst" in nl:
+                dh = "IGST"
+            elif "cgst" in nl:
+                dh = "CGST"
+            elif "sgst" in nl or "utgst" in nl:
+                dh = "SGST/UTGST"
+        if dh:
+            parts.append("<TAXTYPE>GST</TAXTYPE>")
+            parts.append(f"<GSTDUTYHEAD>{xml_escape(dh)}</GSTDUTYHEAD>")
     if gst_applicable.lower() == "not applicable":
         parts.append("<GSTAPPLICABLE>&#4; Not Applicable</GSTAPPLICABLE>")
     if pan:
@@ -1735,6 +1757,8 @@ def tool_create_or_update_ledger(
     reg_type = (gst_reg_type or "").strip()
     if gstin_clean:
         reg_type = reg_type or "Regular"
+    elif not reg_type and group.strip().lower() in ("sundry debtors", "sundry creditors"):
+        reg_type = "Unregistered/Consumer"
     if reg_type:
         st_esc = xml_escape(state.strip()) if state else "Rajasthan"
         parts.append(f"<GSTREGISTRATIONTYPE>{xml_escape(reg_type)}</GSTREGISTRATIONTYPE>")
@@ -1782,8 +1806,37 @@ def _build_purchase_voucher_xml(
     igst_ledger: str = "Input IGST",
     round_off_ledger: str = "Round Off",
     narration: str = "",
+    invoice_date: str = "",
+    party_gstin: str = "",
+    state: str = "",
+    place_of_supply: str = "",
+    country: str = "India",
+    gst_reg_type: str = "",
 ) -> str:
+    if abs(float(igst_amount or 0.0)) > 0.001 and (
+        abs(float(cgst_amount or 0.0)) > 0.001 or abs(float(sgst_amount or 0.0)) > 0.001
+    ):
+        raise ValueError(
+            "Invalid GST combination: a single purchase voucher cannot have both IGST and CGST/SGST. "
+            "Use CGST+SGST for intra-state or IGST for inter-state purchases."
+        )
     dt = norm_date(date)
+    ref_dt = norm_date(invoice_date) if invoice_date else dt
+    gstin_clean = (party_gstin or "").strip().upper()
+    st_clean = (state or "").strip()
+    if gstin_clean:
+        gv = validate_gstin(gstin_clean)
+        if not gv["valid"]:
+            raise ValueError(f"Invalid party_gstin '{gstin_clean}': {gv}")
+        if not st_clean and gv["state_name"] != "Unknown":
+            st_clean = gv["state_name"]
+        elif st_clean and gv["state_name"] != "Unknown" and st_clean.lower() != gv["state_name"].lower():
+            raise ValueError(
+                f"Purchase party state '{st_clean}' conflicts with GSTIN '{gstin_clean}' state '{gv['state_name']}'."
+            )
+    pos_clean = (place_of_supply or st_clean).strip()
+    reg_clean = (gst_reg_type or ("Regular" if gstin_clean else "")).strip()
+    ctry_clean = (country or "India").strip()
     total_party_cr = round(taxable_amount + cgst_amount + sgst_amount + igst_amount + round_off, 2)
     party_esc = xml_escape(party_name.strip())
     ref_esc = xml_escape(invoice_no.strip())
@@ -1835,7 +1888,13 @@ def _build_purchase_voucher_xml(
     <DATE>{dt}</DATE>
     <VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>
     <REFERENCE>{ref_esc}</REFERENCE>
+    <REFERENCEDATE>{ref_dt}</REFERENCEDATE>
     <PARTYLEDGERNAME>{party_esc}</PARTYLEDGERNAME>
+    <COUNTRYOFRESIDENCE>{xml_escape(ctry_clean)}</COUNTRYOFRESIDENCE>
+    {f"<STATENAME>{xml_escape(st_clean)}</STATENAME>" if st_clean else ""}
+    {f"<PLACEOFSUPPLY>{xml_escape(pos_clean)}</PLACEOFSUPPLY>" if pos_clean else ""}
+    {f"<PARTYGSTIN>{gstin_clean}</PARTYGSTIN>" if gstin_clean else ""}
+    {f"<GSTREGISTRATIONTYPE>{xml_escape(reg_clean)}</GSTREGISTRATIONTYPE>" if reg_clean else ""}
     <PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>
     <ISINVOICE>No</ISINVOICE>
     <NARRATION>{nar_esc}</NARRATION>
@@ -1867,6 +1926,9 @@ def tool_post_sales_voucher(
     mailing_name: str = "",
     address_lines: list = None,
     state: str = "Rajasthan",
+    country: str = "India",
+    place_of_supply: str = "",
+    party_gstin: str = "",
     pincode: str = "",
     gst_reg_type: str = "Unregistered/Consumer",
     terms: str = "responsible for 5-year solar service & warranty support",
@@ -2004,9 +2066,25 @@ def tool_post_sales_voucher(
 
     party_esc = xml_escape(party_name.strip())
     mail_esc = xml_escape((mailing_name or "").strip() or party_name.strip())
-    st_esc = xml_escape((state or "Rajasthan").strip())
+    gstin_clean = (party_gstin or "").strip().upper()
+    st_val = (state or "Rajasthan").strip()
+    reg_val = (gst_reg_type or "Unregistered/Consumer").strip()
+    if gstin_clean:
+        gv = validate_gstin(gstin_clean)
+        if not gv["valid"]:
+            raise ValueError(f"Invalid party_gstin '{gstin_clean}': {gv}")
+        if gv["state_name"] != "Unknown" and st_val.lower() != gv["state_name"].lower():
+            raise ValueError(
+                f"Sales party state '{st_val}' conflicts with GSTIN '{gstin_clean}' state '{gv['state_name']}'."
+            )
+        if reg_val == "Unregistered/Consumer":
+            reg_val = "Regular"
+    st_esc = xml_escape(st_val)
+    pos_esc = xml_escape((place_of_supply or st_val).strip())
+    ctry_esc = xml_escape((country or "India").strip())
     pin_esc = xml_escape(str(pincode or "").strip())
-    reg_esc = xml_escape((gst_reg_type or "Unregistered/Consumer").strip())
+    reg_esc = xml_escape(reg_val)
+    gstin_xml_tag = f"<PARTYGSTIN>{gstin_clean}</PARTYGSTIN><CONSIGNEEGSTIN>{gstin_clean}</CONSIGNEEGSTIN>" if gstin_clean else ""
     nar_esc = xml_escape((narration or "").strip())
     vno_tag = f"<VOUCHERNUMBER>{xml_escape(voucher_number.strip())}</VOUCHERNUMBER>" if voucher_number else ""
 
@@ -2067,13 +2145,14 @@ def tool_post_sales_voucher(
       {cons_addr_xml}
       {terms_xml}
       <STATENAME>{st_esc}</STATENAME>
-      <COUNTRYOFRESIDENCE>India</COUNTRYOFRESIDENCE>
+      <COUNTRYOFRESIDENCE>{ctry_esc}</COUNTRYOFRESIDENCE>
       <PARTYPINDETAILS>{pin_esc}</PARTYPINDETAILS>
-      <PLACEOFSUPPLY>{st_esc}</PLACEOFSUPPLY>
+      <PLACEOFSUPPLY>{pos_esc}</PLACEOFSUPPLY>
       <CONSIGNEESTATENAME>{st_esc}</CONSIGNEESTATENAME>
-      <CONSIGNEECOUNTRYNAME>India</CONSIGNEECOUNTRYNAME>
+      <CONSIGNEECOUNTRYNAME>{ctry_esc}</CONSIGNEECOUNTRYNAME>
       <CONSIGNEEPINCODE>{pin_esc}</CONSIGNEEPINCODE>
       <GSTREGISTRATIONTYPE>{reg_esc}</GSTREGISTRATIONTYPE>
+      {gstin_xml_tag}
       <NARRATION>{nar_esc}</NARRATION>
       {"".join(led_xml_parts)}
       {"".join(inv_xml_parts)}
@@ -2844,83 +2923,133 @@ def tool_post_credit_debit_note(
     }
 
 
-def tool_create_or_update_stock_item(
-    name: str,
-    base_unit: str = "NOS",
-    group: str = "",
-    action: str = "Create",
+UQC_MAP = {
+    "NOS": "NOS-NUMBERS",
+    "NO": "NOS-NUMBERS",
+    "NUM": "NOS-NUMBERS",
+    "PCS": "PCS-PIECES",
+    "PC": "PCS-PIECES",
+    "PIECE": "PCS-PIECES",
+    "KGS": "KGS-KILOGRAMS",
+    "KG": "KGS-KILOGRAMS",
+    "GMS": "GMS-GRAMMES",
+    "GM": "GMS-GRAMMES",
+    "MTR": "MTR-METERS",
+    "MTRS": "MTR-METERS",
+    "SET": "SET-SETS",
+    "SETS": "SET-SETS",
+    "BOX": "BOX-BOX",
+    "BAG": "BAG-BAGS",
+    "BAGS": "BAG-BAGS",
+    "LTR": "LTR-LITRES",
+    "LTRS": "LTR-LITRES",
+    "SQM": "SQM-SQ. METERS",
+    "SQF": "SQF-SQUARE FEET",
+    "MTS": "MTS-METRIC TON",
+    "TON": "MTS-METRIC TON",
+    "UNT": "UNT-UNITS",
+    "UNIT": "UNT-UNITS",
+    "PAC": "PAC-PACKS",
+    "PKT": "PAC-PACKS",
+    "ROL": "ROL-ROLLS",
+    "BTL": "BTL-BOTTLES",
+    "DOZ": "DOZ-DOZENS",
+    "KW": "OTH-OTHERS",
+    "KWP": "OTH-OTHERS",
+    "OTH": "OTH-OTHERS",
+}
+
+
+def _resolve_uqc(unit_name: str, explicit_uqc: str = "") -> str:
+    """Resolve official GST UQC (Unique Quantity Code) for TallyPrime UNIT master (GSTR-1 Table 12)."""
+    if (explicit_uqc or "").strip():
+        return explicit_uqc.strip().upper()
+    key = re.sub(r"[^A-Z0-9]", "", (unit_name or "").strip().upper())
+    return UQC_MAP.get(key, "OTH-OTHERS")
+
+
+def _build_gst_and_hsn_blocks(
+    app_from: str,
+    gst_source: str,
     hsn_code: str = "",
     hsn_description: str = "",
     gst_rate: float = None,
     taxability: str = "Taxable",
-    gst_applicable: str = "Applicable",
-    applicable_from: str = "",
-    create_unit_if_missing: bool = True,
-    dry_run: bool = False,
-    company: str = "",
-) -> dict:
+    gst_classification: str = "",
+    reverse_charge: bool = False,
+    ineligible_itc: bool = False,
+) -> list:
     """
-    Create or alter a TallyPrime 3.x-7.x StockItem with valid BASEUNITS,
-    HSNDETAILS.LIST, and GSTDETAILS.LIST (CGST/SGST/IGST rates) to prevent
-    MissingQty and Uncertain GST Transactions.
+    Build TallyPrime 3.x-7.x HSNDETAILS.LIST and GSTDETAILS.LIST XML blocks supporting:
+      - 'gst_classification' -> Use GST Classification (recommended for 1-click bulk rate updates)
+      - 'stock_group'        -> As per Company/Group (inherit from Stock Group or Company)
+      - 'specify_here'       -> Specify Details Here (explicit HSN/GST rate on this master)
     """
-    clean_name = (name or "").strip()
-    unit_clean = (base_unit or "").strip()
-    if not clean_name:
-        raise ValueError("'name' is required.")
-    if not unit_clean or "not applicable" in unit_clean.lower():
-        raise ValueError("A valid 'base_unit' (e.g. 'NOS', 'PCS', 'SET', 'KGS') is required; never 'Not Applicable'.")
-
-    act = "Alter" if (action or "").strip().lower() == "alter" else "Create"
-    app_from = norm_date(applicable_from) if applicable_from else _default_indian_fy_start()
+    blocks = []
+    mode = (gst_source or "").strip().lower()
     tax_clean = (taxability or "Taxable").strip()
     if tax_clean not in ("Taxable", "Exempt", "Nil Rated", "Non-GST"):
         raise ValueError("taxability must be 'Taxable', 'Exempt', 'Nil Rated', or 'Non-GST'.")
 
-    unit_msg = ""
-    if create_unit_if_missing:
-        unit_msg = (
-            '<TALLYMESSAGE xmlns:UDF="TallyUDF">'
-            f'<UNIT NAME="{xml_escape(unit_clean)}" ACTION="Create">'
-            f"<NAME>{xml_escape(unit_clean)}</NAME>"
-            "<ISSIMPLEUNIT>Yes</ISSIMPLEUNIT>"
-            "</UNIT></TALLYMESSAGE>"
+    if mode == "gst_classification":
+        cls = (gst_classification or "").strip()
+        if not cls:
+            raise ValueError("'gst_classification' name is required when gst_source='gst_classification'.")
+        cls_esc = xml_escape(cls)
+        blocks.append(
+            "<HSNDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFHSNDETAILS>Use GST Classification</SRCOFHSNDETAILS>"
+            f"<HSNCLASSIFICATIONNAME>{cls_esc}</HSNCLASSIFICATIONNAME>"
+            "</HSNDETAILS.LIST>"
         )
+        blocks.append(
+            "<GSTDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFGSTDETAILS>Use GST Classification</SRCOFGSTDETAILS>"
+            f"<GSTCLASSIFICATIONNAME>{cls_esc}</GSTCLASSIFICATIONNAME>"
+            "</GSTDETAILS.LIST>"
+        )
+        return blocks
 
-    parts = [
-        f'<NAME.LIST TYPE="String"><NAME>{xml_escape(clean_name)}</NAME></NAME.LIST>',
-        f"<BASEUNITS>{xml_escape(unit_clean)}</BASEUNITS>",
-    ]
-    if group.strip():
-        parts.append(f"<PARENT>{xml_escape(group.strip())}</PARENT>")
+    if mode in ("stock_group", "as_per_company_group", "company_group"):
+        blocks.append(
+            "<HSNDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFHSNDETAILS>As per Company/Group</SRCOFHSNDETAILS>"
+            "</HSNDETAILS.LIST>"
+        )
+        blocks.append(
+            "<GSTDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFGSTDETAILS>As per Company/Group</SRCOFGSTDETAILS>"
+            "</GSTDETAILS.LIST>"
+        )
+        return blocks
 
-    if gst_applicable.strip().lower() == "not applicable":
-        parts.append("<GSTAPPLICABLE>&#4; Not Applicable</GSTAPPLICABLE>")
-    else:
-        parts.append("<GSTAPPLICABLE>&#4; Applicable</GSTAPPLICABLE>")
-
-    if hsn_code.strip():
-        parts.append(
+    # Default: specify_here
+    if (hsn_code or "").strip():
+        blocks.append(
             "<HSNDETAILS.LIST>"
             f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
             "<SRCOFHSNDETAILS>Specify Details Here</SRCOFHSNDETAILS>"
             f"<HSNCODE>{xml_escape(hsn_code.strip())}</HSNCODE>"
-            f"<HSN>{xml_escape((hsn_description or clean_name).strip())}</HSN>"
+            f"<HSN>{xml_escape((hsn_description or hsn_code).strip())}</HSN>"
             "</HSNDETAILS.LIST>"
         )
 
     if gst_rate is not None:
         igst_r = round(float(gst_rate), 2)
         half_r = round(igst_r / 2.0, 2)
-        parts.append(
+        blocks.append(
             "<GSTDETAILS.LIST>"
             f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
             "<SRCOFGSTDETAILS>Specify Details Here</SRCOFGSTDETAILS>"
             "<CALCULATIONTYPE>On Value</CALCULATIONTYPE>"
             f"<TAXABILITY>{xml_escape(tax_clean)}</TAXABILITY>"
-            "<ISREVERSECHARGEAPPLICABLE>No</ISREVERSECHARGEAPPLICABLE>"
+            "<ISREVERSECHARGEAPPLICABLE>" + ("Yes" if reverse_charge else "No") + "</ISREVERSECHARGEAPPLICABLE>"
             "<ISNONGSTGOODS>" + ("Yes" if tax_clean == "Non-GST" else "No") + "</ISNONGSTGOODS>"
-            "<GSTINELIGIBLEITC>No</GSTINELIGIBLEITC>"
+            "<GSTINELIGIBLEITC>" + ("Yes" if ineligible_itc else "No") + "</GSTINELIGIBLEITC>"
             "<STATEWISEDETAILS.LIST>"
             "<STATENAME>&#4; Any</STATENAME>"
             "<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE>"
@@ -2931,6 +3060,231 @@ def tool_create_or_update_stock_item(
             f"<GSTRATE>{igst_r}</GSTRATE></RATEDETAILS.LIST>"
             "</STATEWISEDETAILS.LIST>"
             "</GSTDETAILS.LIST>"
+        )
+    return blocks
+
+
+def tool_create_or_update_gst_classification(
+    name: str,
+    hsn_code: str,
+    gst_rate: float,
+    hsn_description: str = "",
+    taxability: str = "Taxable",
+    reverse_charge: bool = False,
+    ineligible_itc: bool = False,
+    action: str = "Create",
+    applicable_from: str = "",
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Create or alter a reusable TallyPrime GST Classification master (HSN/SAC + GST Rate).
+    Link Stock Groups, Stock Items, or Ledgers to this Classification so a single rate
+    update applies across all linked masters automatically.
+    """
+    clean_name = (name or "").strip()
+    clean_hsn = (hsn_code or "").strip()
+    if not clean_name or not clean_hsn:
+        raise ValueError("Both 'name' and 'hsn_code' are required for a GST Classification.")
+    act = "Alter" if (action or "").strip().lower() == "alter" else "Create"
+    app_from = norm_date(applicable_from) if applicable_from else _default_indian_fy_start()
+
+    blocks = _build_gst_and_hsn_blocks(
+        app_from=app_from,
+        gst_source="specify_here",
+        hsn_code=clean_hsn,
+        hsn_description=hsn_description or clean_name,
+        gst_rate=gst_rate,
+        taxability=taxability,
+        reverse_charge=reverse_charge,
+        ineligible_itc=ineligible_itc,
+    )
+    parts = [f'<NAME.LIST TYPE="String"><NAME>{xml_escape(clean_name)}</NAME></NAME.LIST>'] + blocks
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('All Masters', company)}"
+        '<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        f'<GSTCLASSIFICATION NAME="{xml_escape(clean_name)}" ACTION="{act}">'
+        f"{''.join(parts)}</GSTCLASSIFICATION></TALLYMESSAGE>"
+        "</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+    if dry_run:
+        return {
+            "dry_run": True,
+            "gst_classification": clean_name,
+            "hsn_code": clean_hsn,
+            "gst_rate": round(float(gst_rate), 2),
+            "applicable_from": app_from,
+            "xml": env,
+        }
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "gst_classification": clean_name,
+        "action": act,
+        "hsn_code": clean_hsn,
+        "gst_rate": round(float(gst_rate), 2),
+        "applicable_from": app_from,
+        "result": res,
+    }
+
+
+def tool_create_or_update_stock_group(
+    name: str,
+    parent: str = "Primary",
+    action: str = "Create",
+    gst_source: str = "specify_here",
+    gst_classification: str = "",
+    hsn_code: str = "",
+    hsn_description: str = "",
+    gst_rate: float = None,
+    taxability: str = "Taxable",
+    applicable_from: str = "",
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Create or alter a TallyPrime Stock Group with group-level HSN/GST details
+    or linked to a reusable GST Classification so child Stock Items inherit rates cleanly.
+    """
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("'name' is required for a Stock Group.")
+    act = "Alter" if (action or "").strip().lower() == "alter" else "Create"
+    app_from = norm_date(applicable_from) if applicable_from else _default_indian_fy_start()
+    parent_clean = (parent or "Primary").strip()
+
+    parts = [
+        f'<NAME.LIST TYPE="String"><NAME>{xml_escape(clean_name)}</NAME></NAME.LIST>',
+        f"<PARENT>{xml_escape(parent_clean)}</PARENT>",
+        "<ISADDABLE>Yes</ISADDABLE>",
+    ]
+    parts.extend(
+        _build_gst_and_hsn_blocks(
+            app_from=app_from,
+            gst_source=gst_source,
+            hsn_code=hsn_code,
+            hsn_description=hsn_description or clean_name,
+            gst_rate=gst_rate,
+            taxability=taxability,
+            gst_classification=gst_classification,
+        )
+    )
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('All Masters', company)}"
+        '<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        f'<STOCKGROUP NAME="{xml_escape(clean_name)}" ACTION="{act}">'
+        f"{''.join(parts)}</STOCKGROUP></TALLYMESSAGE>"
+        "</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+    if dry_run:
+        return {
+            "dry_run": True,
+            "stock_group": clean_name,
+            "parent": parent_clean,
+            "gst_source": gst_source,
+            "gst_classification": gst_classification,
+            "hsn_code": hsn_code,
+            "gst_rate": gst_rate,
+            "xml": env,
+        }
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "stock_group": clean_name,
+        "parent": parent_clean,
+        "action": act,
+        "gst_source": gst_source,
+        "result": res,
+    }
+
+
+def tool_create_or_update_stock_item(
+    name: str,
+    base_unit: str = "NOS",
+    group: str = "",
+    action: str = "Create",
+    gst_source: str = "",
+    gst_classification: str = "",
+    hsn_code: str = "",
+    hsn_description: str = "",
+    gst_rate: float = None,
+    taxability: str = "Taxable",
+    gst_applicable: str = "Applicable",
+    type_of_supply: str = "Goods",
+    uqc: str = "",
+    applicable_from: str = "",
+    create_unit_if_missing: bool = True,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Create or alter a TallyPrime 3.x-7.x StockItem with valid BASEUNITS + official GST UQC
+    (REPORTINGUQCNAME), and clean HSN/GST configuration via GST Classification, Stock Group
+    inheritance, or explicit item-level override.
+    """
+    clean_name = (name or "").strip()
+    unit_clean = (base_unit or "").strip()
+    if not clean_name:
+        raise ValueError("'name' is required.")
+    if not unit_clean or "not applicable" in unit_clean.lower():
+        raise ValueError("A valid 'base_unit' (e.g. 'NOS', 'PCS', 'SET', 'KGS') is required; never 'Not Applicable'.")
+
+    act = "Alter" if (action or "").strip().lower() == "alter" else "Create"
+    app_from = norm_date(applicable_from) if applicable_from else _default_indian_fy_start()
+    resolved_uqc = _resolve_uqc(unit_clean, uqc)
+    supply_clean = "Services" if (type_of_supply or "").strip().lower().startswith("serv") else "Goods"
+
+    effective_source = (gst_source or "").strip().lower()
+    if not effective_source:
+        if (gst_classification or "").strip():
+            effective_source = "gst_classification"
+        elif hsn_code.strip() or gst_rate is not None:
+            effective_source = "specify_here"
+        elif group.strip():
+            effective_source = "stock_group"
+        else:
+            effective_source = "specify_here"
+
+    unit_msg = ""
+    if create_unit_if_missing:
+        uqc_esc = xml_escape(resolved_uqc)
+        unit_msg = (
+            '<TALLYMESSAGE xmlns:UDF="TallyUDF">'
+            f'<UNIT NAME="{xml_escape(unit_clean)}" ACTION="Create">'
+            f"<NAME>{xml_escape(unit_clean)}</NAME>"
+            "<ISSIMPLEUNIT>Yes</ISSIMPLEUNIT>"
+            f"<GSTREPUOM>{uqc_esc}</GSTREPUOM>"
+            "<REPORTINGUQCDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            f"<REPORTINGUQCNAME>{uqc_esc}</REPORTINGUQCNAME>"
+            "</REPORTINGUQCDETAILS.LIST>"
+            "</UNIT></TALLYMESSAGE>"
+        )
+
+    parts = [
+        f'<NAME.LIST TYPE="String"><NAME>{xml_escape(clean_name)}</NAME></NAME.LIST>',
+        f"<BASEUNITS>{xml_escape(unit_clean)}</BASEUNITS>",
+        f"<GSTTYPEOFSUPPLY>{supply_clean}</GSTTYPEOFSUPPLY>",
+    ]
+    if group.strip():
+        parts.append(f"<PARENT>{xml_escape(group.strip())}</PARENT>")
+
+    if gst_applicable.strip().lower() == "not applicable":
+        parts.append("<GSTAPPLICABLE>&#4; Not Applicable</GSTAPPLICABLE>")
+    else:
+        parts.append("<GSTAPPLICABLE>&#4; Applicable</GSTAPPLICABLE>")
+        parts.extend(
+            _build_gst_and_hsn_blocks(
+                app_from=app_from,
+                gst_source=effective_source,
+                hsn_code=hsn_code,
+                hsn_description=hsn_description or clean_name,
+                gst_rate=gst_rate,
+                taxability=taxability,
+                gst_classification=gst_classification,
+            )
         )
 
     env = (
@@ -2944,7 +3298,17 @@ def tool_create_or_update_stock_item(
     )
 
     if dry_run:
-        return {"dry_run": True, "stock_item": clean_name, "base_unit": unit_clean, "hsn_code": hsn_code, "gst_rate": gst_rate, "xml": env}
+        return {
+            "dry_run": True,
+            "stock_item": clean_name,
+            "base_unit": unit_clean,
+            "uqc": resolved_uqc,
+            "gst_source": effective_source,
+            "gst_classification": gst_classification,
+            "hsn_code": hsn_code,
+            "gst_rate": gst_rate,
+            "xml": env,
+        }
 
     res = parse_import_result(tally_post(env, timeout=20))
     return {
@@ -2952,11 +3316,12 @@ def tool_create_or_update_stock_item(
         "stock_item": clean_name,
         "action": act,
         "base_unit": unit_clean,
+        "uqc": resolved_uqc,
+        "gst_source": effective_source,
         "hsn_code": hsn_code.strip(),
         "gst_rate": gst_rate,
         "result": res,
     }
-
 
 def tool_audit_gstr1_vs_3b(
     from_date: str,
@@ -4138,7 +4503,7 @@ TOOLS_SCHEMA = [
                 "company": {"type": "string", "description": "Target company name (defaults to active/selected company)"},
                 "mailing_name": {"type": "string"},
                 "address_lines": {"type": "array", "items": {"type": "string"}},
-                "state": {"type": "string"},
+                "state": {"type": "string", "description": "Indian state name (must match GSTIN first 2 digits if GSTIN provided)"}, "country": {"type": "string", "default": "India"}, "gst_duty_head": {"type": "string", "enum": ["CGST", "SGST/UTGST", "IGST"], "description": "For Duties & Taxes GST ledgers"},
                 "country": {"type": "string"},
                 "pincode": {"type": "string"},
                 "telephone": {"type": "string"},
@@ -4287,6 +4652,12 @@ TOOLS_SCHEMA = [
                 "igst_ledger": {"type": "string", "default": "Input IGST"},
                 "round_off_ledger": {"type": "string", "default": "Round Off"},
                 "narration": {"type": "string"},
+                "invoice_date": {"type": "string", "description": "Supplier invoice date YYYY-MM-DD (emits REFERENCEDATE for GSTR-2B)"},
+                "party_gstin": {"type": "string", "description": "Supplier 15-char GSTIN (validated; auto-fills state/Regular)"},
+                "state": {"type": "string", "description": "Supplier state (must match party_gstin if given)"},
+                "place_of_supply": {"type": "string", "description": "GST Place of Supply state"},
+                "country": {"type": "string", "default": "India"},
+                "gst_reg_type": {"type": "string", "enum": ["Regular", "Composition", "Unregistered/Consumer"]},
                 "company": {"type": "string"},
             },
             "required": ["date", "party_name", "invoice_no", "taxable_amount"],
@@ -4470,6 +4841,10 @@ TOOLS_SCHEMA = [
                 "hsn_code": {"type": "string"},
                 "hsn_description": {"type": "string"},
                 "gst_rate": {"type": "number", "description": "Total IGST rate e.g. 18 or 5 (auto-splits CGST/SGST)"},
+                "gst_source": {"type": "string", "enum": ["gst_classification", "stock_group", "specify_here"], "description": "Prefer gst_classification or stock_group for 1-click bulk rate updates"},
+                "gst_classification": {"type": "string", "description": "GST Classification name when gst_source=gst_classification"},
+                "type_of_supply": {"type": "string", "enum": ["Goods", "Services"], "default": "Goods"},
+                "uqc": {"type": "string", "description": "Optional explicit GST UQC e.g. NOS-NUMBERS (auto-mapped from base_unit if omitted)"},
                 "taxability": {"type": "string", "enum": ["Taxable", "Exempt", "Nil Rated", "Non-GST"], "default": "Taxable"},
                 "gst_applicable": {"type": "string", "default": "Applicable"},
                 "applicable_from": {"type": "string"},
@@ -4626,6 +5001,49 @@ TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "tally_create_or_update_gst_classification",
+        "description": "Create or alter a reusable TallyPrime GST Classification master (HSN/SAC + GST Rate). Link Stock Groups, Stock Items, or Ledgers to it so a single GST rate update applies across all linked masters automatically.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Classification name, e.g. 'Solar Panels 5% (8541)' or 'Inverters 18% (8504)'"},
+                "hsn_code": {"type": "string", "description": "4/6/8-digit HSN or SAC code"},
+                "gst_rate": {"type": "number", "description": "Total IGST rate (e.g. 5, 12, 18, 28); auto-splits into CGST+SGST"},
+                "hsn_description": {"type": "string"},
+                "taxability": {"type": "string", "enum": ["Taxable", "Exempt", "Nil Rated", "Non-GST"], "default": "Taxable"},
+                "reverse_charge": {"type": "boolean", "default": False},
+                "ineligible_itc": {"type": "boolean", "default": False},
+                "action": {"type": "string", "enum": ["Create", "Alter"], "default": "Create"},
+                "applicable_from": {"type": "string", "description": "Effective date YYYY-MM-DD (defaults to current FY start)"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["name", "hsn_code", "gst_rate"],
+        },
+    },
+    {
+        "name": "tally_create_or_update_stock_group",
+        "description": "Create or alter a TallyPrime Stock Group with group-level HSN/GST details or linked to a GST Classification (gst_source='gst_classification') so all child Stock Items inherit rates cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "parent": {"type": "string", "default": "Primary"},
+                "action": {"type": "string", "enum": ["Create", "Alter"], "default": "Create"},
+                "gst_source": {"type": "string", "enum": ["specify_here", "gst_classification", "stock_group"], "default": "specify_here"},
+                "gst_classification": {"type": "string", "description": "Required when gst_source='gst_classification'"},
+                "hsn_code": {"type": "string"},
+                "hsn_description": {"type": "string"},
+                "gst_rate": {"type": "number"},
+                "taxability": {"type": "string", "enum": ["Taxable", "Exempt", "Nil Rated", "Non-GST"], "default": "Taxable"},
+                "applicable_from": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
         "name": "tally_extract_bill_local",
         "description": "Extract text, GSTINs, invoice number, HSN, dates, E-Way Bill, and amounts from a bill photo or PDF 100% locally on CPU (RapidOCR/pdfplumber, zero cloud tokens). If handwritten/low-confidence, also generates a compressed grayscale fallback image to cut Vision tokens by 60-75%.",
         "inputSchema": {
@@ -4680,6 +5098,8 @@ TOOL_HANDLERS = {
     "tally_get_ledger_statement": lambda args: tool_get_ledger_statement(**args),
     "tally_get_financial_summary": lambda args: tool_get_financial_summary(**args),
     "tally_batch_fix_uncertain_vouchers": lambda args: tool_batch_fix_uncertain_vouchers(**args),
+    "tally_create_or_update_gst_classification": lambda args: tool_create_or_update_gst_classification(**args),
+    "tally_create_or_update_stock_group": lambda args: tool_create_or_update_stock_group(**args),
     "tally_extract_bill_local": lambda args: tool_extract_bill_local(**args),
 }
 

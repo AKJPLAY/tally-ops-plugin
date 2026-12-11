@@ -1,13 +1,13 @@
 {
   "name": "tally-ops",
   "displayName": "TallyPrime Local Operations",
-  "description": "Zero-dependency local TallyPrime MCP server (33 tools) with company creation, cold zip backups, GSTR-2B local reconciler, GSTR-1 vs 3B mismatch & batch uncertain-voucher fixer, Rule 88A ITC set-off, Receivables/Payables ageing, Ledger Statement & P&L/Balance Sheet summaries, multi-company OCR, JSONL audit trail, and strict anti-error guardrails.",
+  "description": "Zero-dependency local TallyPrime MCP server (35 tools) with GST Classification & Stock Group hierarchy, UQC-enabled Stock Items, strict GSTIN/State/Place-of-Supply voucher guards, company creation, cold zip backups, GSTR-2B local reconciler, GSTR-1 vs 3B mismatch & batch uncertain-voucher fixer, Rule 88A ITC set-off, Receivables/Payables ageing, Ledger Statement & P&L/Balance Sheet summaries, multi-company OCR, JSONL audit trail, and beginner-model-friendly accounting skills.",
   "suggestedPrompts": [
     "Check TallyPrime connection and list loaded companies",
+    "Create a reusable GST Classification, Stock Group, and Stock Item with UQC",
     "Take a cold zip backup of the active Tally company before bulk edits",
     "Reconcile my downloaded GSTR-2B JSON/CSV against Tally Purchase Register",
     "Audit GSTR-1 vs GSTR-3B mismatches and batch-fix Uncertain Transactions",
-    "Show Receivables ageing, Trial Balance, and P&L / Balance Sheet summary",
-    "Compute GST Rule 88A ITC set-off and post month-end adjustment journal"
+    "Show Receivables ageing, Trial Balance, and P&L / Balance Sheet summary"
   ]
 }
