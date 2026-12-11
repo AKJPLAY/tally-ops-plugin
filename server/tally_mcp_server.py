@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.2.0
+Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.3.0
 Talks directly to TallyPrime XML HTTP Server (default http://127.0.0.1:9000).
 All Tally operations, GSTIN validation, duplicate checks, 70:30 solar sales
 invoices, safe Master-ID alter/cancel, bank reconciliation, GST audits, and
@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 
 
 def _load_local_env() -> None:
@@ -51,6 +51,54 @@ TALLY_EXE = os.environ.get("TALLY_EXE", r"C:\Program Files\TallyPrime\tally.exe"
 TALLY_INI = os.environ.get("TALLY_INI", r"C:\Program Files\TallyPrime\tally.ini")
 DEFAULT_TIMEOUT = int(os.environ.get("TALLY_TIMEOUT", "25"))
 SELECTED_COMPANY = os.environ.get("TALLY_COMPANY", "").strip()
+
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BACKUP_DIR = os.environ.get("TALLY_BACKUP_DIR", "").strip() or os.path.join(PLUGIN_ROOT, "backups")
+AUDIT_LOG_PATH = os.environ.get("TALLY_AUDIT_LOG", "").strip() or os.path.join(PLUGIN_ROOT, "logs", "tally_audit.jsonl")
+
+MUTATING_TOOLS = {
+    "tally_create_company",
+    "tally_configure_company_features",
+    "tally_backup_company",
+    "tally_create_or_update_ledger",
+    "tally_create_or_update_stock_item",
+    "tally_post_purchase_voucher",
+    "tally_post_sales_voucher",
+    "tally_post_payment_receipt",
+    "tally_post_journal_voucher",
+    "tally_post_contra_voucher",
+    "tally_post_credit_debit_note",
+    "tally_alter_or_cancel_voucher",
+    "tally_fix_voucher_for_gst_return",
+    "tally_batch_fix_uncertain_vouchers",
+    "tally_import_csv_purchases",
+    "tally_compute_gst_setoff",
+}
+
+
+def _append_audit_log(tool_name: str, args: dict, status: str, summary: dict = None, error: str = "") -> None:
+    """Append a local JSONL audit record for write/alter/backup operations (never writes to stdout)."""
+    try:
+        log_dir = os.path.dirname(AUDIT_LOG_PATH)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        record = {
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "tool": tool_name,
+            "company": (args or {}).get("company") or SELECTED_COMPANY or "(active)",
+            "dry_run": bool((args or {}).get("dry_run", False)),
+            "status": status,
+            "args_keys": sorted(list((args or {}).keys())),
+        }
+        if summary is not None:
+            record["summary"] = summary
+        if error:
+            record["error"] = str(error)[:500]
+        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
 
 STATE_CODES = {
     "01": "Jammu & Kashmir", "02": "Himachal Pradesh", "03": "Punjab",
@@ -3386,6 +3434,609 @@ def tool_compute_gst_setoff(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# v2.3.0 Tools: Cold Backup, GSTR-2B Reconciler, Outstanding Bills Ageing,
+# Ledger Statement, Financial Summary (TB/P&L/BS), Batch Uncertain Fixer
+# ---------------------------------------------------------------------------
+
+def tool_backup_company(
+    company_number: str = "",
+    backup_dir: str = "",
+    dry_run: bool = False,
+) -> dict:
+    """
+    Take a cold timestamped .zip backup of a Tally company data folder
+    (e.g. before bulk alterations, deletions, or month-end GST filing).
+    """
+    ini = _read_tally_ini()
+    data_dir = ini["data_dir"]
+    code = re.sub(r"\D", "", str(company_number or ""))
+    if not code:
+        try:
+            st = tool_check_connection()
+            active = (st.get("active_company") or SELECTED_COMPANY or "").strip().lower()
+            for c in st.get("loaded_companies", []):
+                if active and c["name"].strip().lower() == active:
+                    code = c["company_number"]
+                    break
+            if not code and st.get("loaded_companies"):
+                code = st["loaded_companies"][0]["company_number"]
+        except Exception:
+            pass
+    if not code:
+        code = re.sub(r"\D", "", ini.get("load_code", ""))
+    if not code:
+        raise ValueError("Pass company_number (e.g. '100064') or have a company loaded in TallyPrime.")
+
+    src_dir = os.path.join(data_dir, code)
+    if not os.path.isdir(src_dir):
+        raise FileNotFoundError(f"Company folder not found: {src_dir}")
+    meta = _inspect_company_folder(src_dir)
+    if not meta["valid_tally_folder"]:
+        raise ValueError(f"Folder {src_dir} does not contain Company.900 or Company.1800.")
+
+    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", meta.get("name") or f"company_{code}").strip("_")[:40]
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    target_dir = (backup_dir or "").strip() or BACKUP_DIR
+    zip_path = os.path.join(target_dir, f"{code}_{safe_name}_{ts}.zip")
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "company_number": code,
+            "source_dir": src_dir,
+            "backup_zip_path": zip_path,
+            "company_metadata": meta,
+        }
+
+    os.makedirs(target_dir, exist_ok=True)
+    files_added = 0
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root_d, _, filenames in os.walk(src_dir):
+            for fname in sorted(filenames):
+                full = os.path.join(root_d, fname)
+                rel = os.path.relpath(full, os.path.dirname(src_dir))
+                zf.write(full, rel)
+                files_added += 1
+
+    size_kb = round(os.path.getsize(zip_path) / 1024.0, 2)
+    return {
+        "backed_up": True,
+        "company_number": code,
+        "company_name": meta.get("name", ""),
+        "backup_zip_path": zip_path,
+        "files_archived": files_added,
+        "zip_size_kb": size_kb,
+        "company_metadata": meta,
+    }
+
+
+def _norm_inv_key(inv_no: str) -> str:
+    """Normalize invoice numbers for GSTR-2B matching (uppercase, strip spaces/leading zeros)."""
+    s = re.sub(r"\s+", "", (inv_no or "").upper())
+    return s.lstrip("0") or s
+
+
+def _parse_gstr2b_file(gstr2b_path: str) -> list:
+    """Parse official GST Portal GSTR-2B JSON or flat CSV into normalized invoice records."""
+    if not os.path.isfile(gstr2b_path):
+        raise FileNotFoundError(f"GSTR-2B file not found: {gstr2b_path}")
+    ext = os.path.splitext(gstr2b_path)[1].lower()
+    rows = []
+
+    if ext == ".json":
+        with open(gstr2b_path, "r", encoding="utf-8-sig") as f:
+            payload = json.load(f)
+        docdata = (payload.get("data") or payload).get("docdata") or payload
+        for supplier in docdata.get("b2b") or []:
+            ctin = (supplier.get("ctin") or "").strip().upper()
+            trdnm = (supplier.get("trdnm") or "").strip()
+            for inv in supplier.get("inv") or []:
+                inum = (inv.get("inum") or "").strip()
+                idt = (inv.get("idt") or "").strip()
+                igst = cgst = sgst = txval = 0.0
+                for item in inv.get("items") or []:
+                    txval += float(item.get("txval") or 0.0)
+                    igst += float(item.get("igst") or 0.0)
+                    cgst += float(item.get("cgst") or 0.0)
+                    sgst += float(item.get("sgst") or 0.0)
+                if not inv.get("items"):
+                    txval = float(inv.get("txval") or 0.0)
+                    igst = float(inv.get("igst") or 0.0)
+                    cgst = float(inv.get("cgst") or 0.0)
+                    sgst = float(inv.get("sgst") or 0.0)
+                rows.append({
+                    "gstin": ctin,
+                    "supplier_name": trdnm,
+                    "invoice_no": inum,
+                    "date": idt,
+                    "taxable": round(txval, 2),
+                    "igst": round(igst, 2),
+                    "cgst": round(cgst, 2),
+                    "sgst": round(sgst, 2),
+                    "total_tax": round(igst + cgst + sgst, 2),
+                })
+        return rows
+
+    # Flat CSV fallback
+    with open(gstr2b_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            rl = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
+            ctin = (rl.get("gstin") or rl.get("ctin") or rl.get("supplier_gstin") or "").upper()
+            inum = rl.get("invoice_no") or rl.get("inum") or rl.get("inv_no") or ""
+            if not inum:
+                continue
+            txval = float(rl.get("taxable") or rl.get("taxable_value") or rl.get("txval") or 0.0)
+            igst = float(rl.get("igst") or 0.0)
+            cgst = float(rl.get("cgst") or 0.0)
+            sgst = float(rl.get("sgst") or 0.0)
+            rows.append({
+                "gstin": ctin,
+                "supplier_name": rl.get("supplier_name") or rl.get("trdnm") or rl.get("party_name") or "",
+                "invoice_no": inum,
+                "date": rl.get("date") or rl.get("idt") or "",
+                "taxable": round(txval, 2),
+                "igst": round(igst, 2),
+                "cgst": round(cgst, 2),
+                "sgst": round(sgst, 2),
+                "total_tax": round(igst + cgst + sgst, 2),
+            })
+    return rows
+
+
+def tool_reconcile_gstr2b(
+    gstr2b_path: str,
+    from_date: str,
+    to_date: str,
+    tolerance: float = 1.0,
+    company: str = "",
+) -> dict:
+    """
+    100% local GSTR-2B (JSON or CSV) vs live TallyPrime Purchase Register reconciler.
+    Classifies invoices into matched, value_or_tax_mismatch, only_in_gstr2b, and only_in_tally_books.
+    """
+    fd = norm_date(from_date)
+    td = norm_date(to_date)
+    tol = abs(float(tolerance or 1.0))
+    portal_rows = _parse_gstr2b_file(gstr2b_path)
+
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>Pur2B</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{fd}</SVFROMDATE>
+      <SVTODATE>{td}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="Pur2B">
+        <TYPE>Voucher</TYPE>
+        <FETCH>MasterID, Date, VoucherTypeName, VoucherNumber, Reference, PartyLedgerName, PartyGSTIN, IsCancelled, IsOptional, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, LedgerEntries.LedgerName, LedgerEntries.Amount</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=30))
+
+    books_rows = []
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        if (v.findtext("ISOPTIONAL") or "").strip().lower() == "yes":
+            continue
+        dt = (v.findtext("DATE") or "").strip()
+        if dt < fd or dt > td:
+            continue
+        vtu = (v.findtext("VOUCHERTYPENAME") or "").strip().upper()
+        if "PURCHASE" not in vtu:
+            continue
+        entries = v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST")
+        tax = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0}
+        for e in entries:
+            h = _classify_gst_head(e.findtext("LEDGERNAME") or "")
+            if h:
+                tax[h] += -float(e.findtext("AMOUNT") or 0.0)
+        tot_tax = round(sum(tax.values()), 2)
+        if tot_tax < 0.01:
+            continue
+        inv_no = (v.findtext("REFERENCE") or v.findtext("VOUCHERNUMBER") or "").strip()
+        books_rows.append({
+            "master_id": (v.findtext("MASTERID") or "").strip(),
+            "date": dt,
+            "party_name": (v.findtext("PARTYLEDGERNAME") or "").strip(),
+            "gstin": (v.findtext("PARTYGSTIN") or "").strip().upper(),
+            "invoice_no": inv_no,
+            "igst": round(tax["IGST"], 2),
+            "cgst": round(tax["CGST"], 2),
+            "sgst": round(tax["SGST"], 2),
+            "total_tax": tot_tax,
+        })
+
+    # Index books by (gstin, norm_inv) and fallback by norm_inv
+    books_by_pair = {}
+    books_by_inv = {}
+    for idx, b in enumerate(books_rows):
+        k_inv = _norm_inv_key(b["invoice_no"])
+        if b["gstin"]:
+            books_by_pair.setdefault((b["gstin"], k_inv), []).append(idx)
+        books_by_inv.setdefault(k_inv, []).append(idx)
+
+    matched_book_idxs = set()
+    matched = []
+    mismatched = []
+    only_in_2b = []
+
+    for p in portal_rows:
+        k_inv = _norm_inv_key(p["invoice_no"])
+        cand_idxs = [i for i in books_by_pair.get((p["gstin"], k_inv), []) if i not in matched_book_idxs]
+        match_mode = "gstin+invoice"
+        if not cand_idxs:
+            cand_idxs = [i for i in books_by_inv.get(k_inv, []) if i not in matched_book_idxs]
+            match_mode = "invoice_only"
+
+        if not cand_idxs:
+            only_in_2b.append(p)
+            continue
+
+        b_idx = cand_idxs[0]
+        matched_book_idxs.add(b_idx)
+        b = books_rows[b_idx]
+        diff_tax = round(b["total_tax"] - p["total_tax"], 2)
+        if abs(diff_tax) <= tol and match_mode == "gstin+invoice":
+            matched.append({"portal": p, "books": b, "tax_diff": diff_tax})
+        else:
+            mismatched.append({
+                "match_mode": match_mode,
+                "portal": p,
+                "books": b,
+                "tax_diff": diff_tax,
+                "note": (
+                    "Matched by invoice number only (PartyGSTIN missing/different in Tally)."
+                    if match_mode == "invoice_only"
+                    else f"Tax difference of {diff_tax:.2f} exceeds tolerance {tol:.2f}."
+                ),
+            })
+
+    only_in_books = [b for idx, b in enumerate(books_rows) if idx not in matched_book_idxs]
+
+    portal_itc = round(sum(p["total_tax"] for p in portal_rows), 2)
+    books_itc = round(sum(b["total_tax"] for b in books_rows), 2)
+    itc_at_risk = round(sum(b["total_tax"] for b in only_in_books), 2)
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "from_date": fd,
+        "to_date": td,
+        "tolerance": tol,
+        "summary": {
+            "portal_2b_count": len(portal_rows),
+            "tally_books_count": len(books_rows),
+            "matched_count": len(matched),
+            "mismatch_count": len(mismatched),
+            "only_in_gstr2b_count": len(only_in_2b),
+            "only_in_tally_books_count": len(only_in_books),
+            "portal_2b_total_itc": portal_itc,
+            "tally_books_total_itc": books_itc,
+            "itc_at_risk_only_in_books": itc_at_risk,
+        },
+        "matched": matched,
+        "value_or_tax_mismatch": mismatched,
+        "only_in_gstr2b": only_in_2b,
+        "only_in_tally_books": only_in_books,
+    }
+
+
+def tool_get_outstanding_bills(
+    bill_type: str = "Receivables",
+    party_search: str = "",
+    as_of_date: str = "",
+    company: str = "",
+) -> dict:
+    """
+    Fetch live bill-wise outstanding Receivables or Payables from TallyPrime
+    with 0-30 / 31-60 / 61-90 / 90+ days ageing buckets.
+    """
+    bt = (bill_type or "Receivables").strip().title()
+    if bt not in ("Receivables", "Payables"):
+        raise ValueError("bill_type must be 'Receivables' or 'Payables'.")
+
+    as_of = norm_date(as_of_date) if as_of_date else datetime.date.today().strftime("%Y%m%d")
+    as_of_dt = datetime.date(int(as_of[:4]), int(as_of[4:6]), int(as_of[6:8]))
+    coll_type = "BillsReceivable" if bt == "Receivables" else "BillsPayable"
+
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>OutBills</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}<SVTODATE>{as_of}</SVTODATE></STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="OutBills">
+        <TYPE>Bill</TYPE>
+        <FILTERS>{coll_type}</FILTERS>
+        <FETCH>Name, Parent, BillDate, BillCreditPeriod, ClosingBalance, OpeningBalance</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=25))
+    q = (party_search or "").strip().lower()
+    buckets = {"0_30": 0.0, "31_60": 0.0, "61_90": 0.0, "90_plus": 0.0}
+    bills = []
+
+    for b in root.findall(".//BILL"):
+        bname = (b.attrib.get("NAME") or (b.findtext("NAME") or "")).strip()
+        party = (b.findtext("PARENT") or "").strip()
+        if q and q not in party.lower():
+            continue
+        cl_raw = (b.findtext("CLOSINGBALANCE") or "0").strip()
+        try:
+            cl_val = float(cl_raw)
+        except ValueError:
+            cl_val = 0.0
+        if abs(cl_val) < 0.01:
+            continue
+        # Receivables are Dr (negative in Tally), Payables are Cr (positive in Tally)
+        if bt == "Receivables" and cl_val > 0:
+            continue
+        if bt == "Payables" and cl_val < 0:
+            continue
+
+        amt = round(abs(cl_val), 2)
+        bdate_str = (b.findtext("BILLDATE") or "").strip()
+        age_days = 0
+        if re.fullmatch(r"\d{8}", bdate_str):
+            bdt = datetime.date(int(bdate_str[:4]), int(bdate_str[4:6]), int(bdate_str[6:8]))
+            age_days = max(0, (as_of_dt - bdt).days)
+
+        if age_days <= 30:
+            bucket = "0_30"
+        elif age_days <= 60:
+            bucket = "31_60"
+        elif age_days <= 90:
+            bucket = "61_90"
+        else:
+            bucket = "90_plus"
+        buckets[bucket] = round(buckets[bucket] + amt, 2)
+
+        bills.append({
+            "party": party,
+            "bill_ref": bname,
+            "bill_date": bdate_str,
+            "age_days": age_days,
+            "ageing_bucket": bucket,
+            "pending_amount": amt,
+        })
+
+    bills.sort(key=lambda x: (-x["age_days"], -x["pending_amount"]))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "bill_type": bt,
+        "as_of_date": as_of,
+        "bill_count": len(bills),
+        "total_pending": round(sum(b["pending_amount"] for b in bills), 2),
+        "ageing_buckets": buckets,
+        "bills": bills,
+    }
+
+
+def tool_get_ledger_statement(
+    ledger_name: str,
+    from_date: str,
+    to_date: str,
+    company: str = "",
+) -> dict:
+    """
+    Fetch date-range ledger statement for any party/expense/bank ledger with
+    Opening Balance, chronological Dr/Cr rows, running balance, and Closing Balance.
+    """
+    lname = (ledger_name or "").strip()
+    if not lname:
+        raise ValueError("'ledger_name' is required.")
+    fd = norm_date(from_date)
+    td = norm_date(to_date)
+
+    # 1. Opening & Closing balance from ledger master
+    led_res = tool_list_ledgers(search=lname, company=company)
+    op_bal = 0.0
+    cl_bal = 0.0
+    exact_name = lname
+    for l in led_res["ledgers"]:
+        if l["name"].strip().lower() == lname.lower():
+            op_bal = float(l["opening_balance"])
+            cl_bal = float(l["closing_balance"])
+            exact_name = l["name"]
+            break
+
+    # 2. Vouchers touching this ledger in date range
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>LedStmt</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{fd}</SVFROMDATE>
+      <SVTODATE>{td}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="LedStmt">
+        <TYPE>Voucher</TYPE>
+        <FETCH>MasterID, Date, VoucherTypeName, VoucherNumber, IsCancelled, Narration, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, LedgerEntries.LedgerName, LedgerEntries.Amount</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=25))
+    target_l = exact_name.lower()
+    txns = []
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        dt = (v.findtext("DATE") or "").strip()
+        if dt < fd or dt > td:
+            continue
+        ents = [
+            ((e.findtext("LEDGERNAME") or "").strip(), float(e.findtext("AMOUNT") or 0.0))
+            for e in (v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST"))
+        ]
+        hits = [amt for n, amt in ents if n.lower() == target_l]
+        if not hits:
+            continue
+        net = round(sum(hits), 2)
+        others = [n for n, _ in ents if n.lower() != target_l]
+        txns.append({
+            "master_id": (v.findtext("MASTERID") or "").strip(),
+            "date": dt,
+            "voucher_type": (v.findtext("VOUCHERTYPENAME") or "").strip(),
+            "voucher_number": (v.findtext("VOUCHERNUMBER") or "").strip(),
+            "particulars": others[0] if len(others) == 1 else ", ".join(others[:3]),
+            "debit": round(abs(net), 2) if net < 0 else 0.0,
+            "credit": round(net, 2) if net > 0 else 0.0,
+            "signed_amount": net,
+            "narration": (v.findtext("NARRATION") or "").strip(),
+        })
+
+    txns.sort(key=lambda x: (x["date"], x["master_id"]))
+    running = op_bal
+    total_dr = 0.0
+    total_cr = 0.0
+    for t in txns:
+        running = round(running + t["signed_amount"], 2)
+        total_dr += t["debit"]
+        total_cr += t["credit"]
+        t["running_balance"] = round(abs(running), 2)
+        t["running_drcr"] = "Dr" if running < 0 else ("Cr" if running > 0 else "Nil")
+        del t["signed_amount"]
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "ledger": exact_name,
+        "from_date": fd,
+        "to_date": td,
+        "opening_balance": round(abs(op_bal), 2),
+        "opening_drcr": "Dr" if op_bal < 0 else ("Cr" if op_bal > 0 else "Nil"),
+        "period_total_debit": round(total_dr, 2),
+        "period_total_credit": round(total_cr, 2),
+        "closing_balance": round(abs(cl_bal), 2),
+        "closing_drcr": "Dr" if cl_bal < 0 else ("Cr" if cl_bal > 0 else "Nil"),
+        "transaction_count": len(txns),
+        "transactions": txns,
+    }
+
+
+def tool_get_financial_summary(company: str = "") -> dict:
+    """
+    Fetch live Trial Balance totals, Trading/P&L summary, and Balance Sheet
+    key heads (Cash/Bank, Debtors, Creditors, Duties & Taxes, Capital) from TallyPrime.
+    """
+    all_led = tool_list_ledgers(include_zero=False, company=company)["ledgers"]
+    tb_dr = 0.0
+    tb_cr = 0.0
+    by_group = defaultdict(float)
+
+    for l in all_led:
+        cb = float(l["closing_balance"])
+        if cb < 0:
+            tb_dr += abs(cb)
+        elif cb > 0:
+            tb_cr += cb
+        grp = (l.get("group") or "Unclassified").strip()
+        by_group[grp] += cb
+
+    def _grp_sum(keywords: tuple, exclude: tuple = ()) -> float:
+        tot = 0.0
+        for g, val in by_group.items():
+            gl = g.lower()
+            if exclude and any(e in gl for e in exclude):
+                continue
+            if any(k in gl for k in keywords):
+                tot += val
+        return round(tot, 2)
+
+    sales_cr = round(max(0.0, _grp_sum(("sales accounts", "direct incomes"), exclude=("indirect",))), 2)
+    indirect_inc_cr = round(max(0.0, _grp_sum(("indirect incomes",))), 2)
+    purchases_dr = round(abs(min(0.0, _grp_sum(("purchase accounts", "direct expenses"), exclude=("indirect",)))), 2)
+    indirect_exp_dr = round(abs(min(0.0, _grp_sum(("indirect expenses",)))), 2)
+    gross_profit = round(sales_cr - purchases_dr, 2)
+    net_profit = round(gross_profit + indirect_inc_cr - indirect_exp_dr, 2)
+
+    cash_bank = _grp_sum(("bank accounts", "cash-in-hand", "bank od"))
+    debtors = _grp_sum(("sundry debtors",))
+    creditors = _grp_sum(("sundry creditors",))
+    duties = _grp_sum(("duties & taxes",))
+    capital = _grp_sum(("capital account", "reserves & surplus"))
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "active_ledger_count": len(all_led),
+        "trial_balance": {
+            "total_debit": round(tb_dr, 2),
+            "total_credit": round(tb_cr, 2),
+            "difference": round(tb_dr - tb_cr, 2),
+        },
+        "profit_and_loss_summary": {
+            "sales_and_direct_income": sales_cr,
+            "purchases_and_direct_expenses": purchases_dr,
+            "gross_profit": gross_profit,
+            "indirect_incomes": indirect_inc_cr,
+            "indirect_expenses": indirect_exp_dr,
+            "estimated_net_profit": net_profit,
+        },
+        "balance_sheet_snapshot": {
+            "cash_and_bank": {"amount": round(abs(cash_bank), 2), "drcr": "Dr" if cash_bank < 0 else "Cr"},
+            "sundry_debtors": {"amount": round(abs(debtors), 2), "drcr": "Dr" if debtors < 0 else "Cr"},
+            "sundry_creditors": {"amount": round(abs(creditors), 2), "drcr": "Dr" if creditors < 0 else "Cr"},
+            "duties_and_taxes": {"amount": round(abs(duties), 2), "drcr": "Dr (ITC)" if duties < 0 else "Cr (Payable)"},
+            "capital_and_reserves": {"amount": round(abs(capital), 2), "drcr": "Dr" if capital < 0 else "Cr"},
+        },
+        "group_balances": {k: round(v, 2) for k, v in sorted(by_group.items())},
+    }
+
+
+def tool_batch_fix_uncertain_vouchers(
+    fixes: list,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Safely fix up to 10 Uncertain/Excluded vouchers in one batch using
+    tally_fix_voucher_for_gst_return. Skips IRN/E-Way-Bill locked vouchers
+    without aborting the rest of the batch.
+    """
+    if not isinstance(fixes, list) or not fixes:
+        raise ValueError("'fixes' must be a non-empty list of fix dicts (max 10 per batch).")
+    if len(fixes) > 10:
+        raise ValueError(
+            f"Batch size {len(fixes)} exceeds safety limit of 10 vouchers per batch. Split into smaller batches."
+        )
+
+    results = []
+    succeeded = 0
+    blocked_or_failed = 0
+    for item in fixes:
+        kw = dict(item)
+        kw["dry_run"] = dry_run
+        if company and not kw.get("company"):
+            kw["company"] = company
+        try:
+            r = tool_fix_voucher_for_gst_return(**kw)
+            results.append({"status": "ok", "master_id": str(kw.get("master_id", "")), "detail": r})
+            succeeded += 1
+        except Exception as e:
+            results.append({"status": "skipped_or_error", "master_id": str(kw.get("master_id", "")), "error": str(e)})
+            blocked_or_failed += 1
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "dry_run": dry_run,
+        "total_requested": len(fixes),
+        "succeeded": succeeded,
+        "skipped_or_failed": blocked_or_failed,
+        "results": results,
+    }
+
+
 # ---------------------------------------------------------------------------
 # MCP Tool Registry (JSON-RPC 2.0 over Stdio)
 # ---------------------------------------------------------------------------
@@ -3897,6 +4548,84 @@ TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "tally_backup_company",
+        "description": "Create a cold timestamped .zip backup of a TallyPrime company data folder into backups/ before bulk edits or month-end GST filing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "company_number": {"type": "string", "description": "Optional numeric company folder code (auto-detected if omitted)"},
+                "backup_dir": {"type": "string", "description": "Optional target directory (defaults to plugin backups/)"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_reconcile_gstr2b",
+        "description": "100% local GSTR-2B (official GST Portal JSON or CSV) vs live TallyPrime Purchase Register reconciler: flags Matched, Value/Tax Mismatch, Only in 2B, and Only in Books (ITC risk).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "gstr2b_path": {"type": "string", "description": "Path to GSTR-2B .json or .csv file"},
+                "from_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "to_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "tolerance": {"type": "number", "default": 1.0},
+                "company": {"type": "string"},
+            },
+            "required": ["gstr2b_path", "from_date", "to_date"],
+        },
+    },
+    {
+        "name": "tally_get_outstanding_bills",
+        "description": "Fetch live bill-wise pending Receivables or Payables from TallyPrime with 0-30, 31-60, 61-90, and 90+ days ageing buckets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bill_type": {"type": "string", "enum": ["Receivables", "Payables"], "default": "Receivables"},
+                "party_search": {"type": "string"},
+                "as_of_date": {"type": "string"},
+                "company": {"type": "string"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_get_ledger_statement",
+        "description": "Fetch Opening Balance, chronological Dr/Cr entries with running balance, and Closing Balance for any party, bank, or expense ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ledger_name": {"type": "string"},
+                "from_date": {"type": "string"},
+                "to_date": {"type": "string"},
+                "company": {"type": "string"},
+            },
+            "required": ["ledger_name", "from_date", "to_date"],
+        },
+    },
+    {
+        "name": "tally_get_financial_summary",
+        "description": "Fetch live Trial Balance totals, P&L summary (Sales, Purchases, Gross/Net Profit), and Balance Sheet snapshot (Cash/Bank, Debtors, Creditors, Duties & Taxes) from TallyPrime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"company": {"type": "string"}},
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_batch_fix_uncertain_vouchers",
+        "description": "Safely fix up to 10 Uncertain/Excluded vouchers in a single batch (skipping any IRN/E-Way-Bill locked vouchers without aborting). Supports dry_run=True.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fixes": {"type": "array", "items": {"type": "object"}, "description": "List of up to 10 fix dicts (each with master_id, date, and fields to update)"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["fixes"],
+        },
+    },
+    {
         "name": "tally_extract_bill_local",
         "description": "Extract text, GSTINs, invoice number, HSN, dates, E-Way Bill, and amounts from a bill photo or PDF 100% locally on CPU (RapidOCR/pdfplumber, zero cloud tokens). If handwritten/low-confidence, also generates a compressed grayscale fallback image to cut Vision tokens by 60-75%.",
         "inputSchema": {
@@ -3945,6 +4674,12 @@ TOOL_HANDLERS = {
     "tally_audit_gstr1_vs_3b": lambda args: tool_audit_gstr1_vs_3b(**args),
     "tally_fix_voucher_for_gst_return": lambda args: tool_fix_voucher_for_gst_return(**args),
     "tally_compute_gst_setoff": lambda args: tool_compute_gst_setoff(**args),
+    "tally_backup_company": lambda args: tool_backup_company(**args),
+    "tally_reconcile_gstr2b": lambda args: tool_reconcile_gstr2b(**args),
+    "tally_get_outstanding_bills": lambda args: tool_get_outstanding_bills(**args),
+    "tally_get_ledger_statement": lambda args: tool_get_ledger_statement(**args),
+    "tally_get_financial_summary": lambda args: tool_get_financial_summary(**args),
+    "tally_batch_fix_uncertain_vouchers": lambda args: tool_batch_fix_uncertain_vouchers(**args),
     "tally_extract_bill_local": lambda args: tool_extract_bill_local(**args),
 }
 
@@ -4001,6 +4736,13 @@ def run_mcp_stdio() -> None:
                 continue
             try:
                 result = handler(t_args)
+                if t_name in MUTATING_TOOLS:
+                    _append_audit_log(
+                        t_name,
+                        t_args,
+                        status="ok",
+                        summary={k: result.get(k) for k in ("created", "backed_up", "company_number", "master_id", "voucher_number", "succeeded", "total_created") if isinstance(result, dict) and k in result},
+                    )
                 _send_jsonrpc({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4009,6 +4751,8 @@ def run_mcp_stdio() -> None:
                     },
                 })
             except Exception as e:
+                if t_name in MUTATING_TOOLS:
+                    _append_audit_log(t_name, t_args, status="error", error=str(e))
                 _send_jsonrpc({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -4096,6 +4840,16 @@ def run_cli(argv: list) -> None:
         fd = argv[1] if len(argv) >= 2 else "20260401"
         td = argv[2] if len(argv) >= 3 else "20261130"
         print(json.dumps(tool_compute_gst_setoff(from_date=fd, to_date=td), indent=2))
+    elif cmd == "backup":
+        code = argv[1] if len(argv) >= 2 and argv[1].isdigit() else ""
+        print(json.dumps(tool_backup_company(company_number=code, dry_run=("--dry-run" in argv)), indent=2))
+    elif cmd == "financials":
+        print(json.dumps(tool_get_financial_summary(), indent=2))
+    elif cmd == "outstanding":
+        bt = argv[1] if len(argv) >= 2 else "Receivables"
+        print(json.dumps(tool_get_outstanding_bills(bill_type=bt), indent=2))
+    elif cmd == "reconcile-2b" and len(argv) >= 4:
+        print(json.dumps(tool_reconcile_gstr2b(gstr2b_path=argv[1], from_date=argv[2], to_date=argv[3]), indent=2))
     else:
         print("Usage: python tally_mcp_server.py --cli [status|companies|company-info [name]|create-company <name> [--state S] [--fy YYYY-MM-DD] [--gstin G] [--mode ui|clone] [--template CODE] [--dry-run] [--default]|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|stock [search]|gst [from] [to]|validate-gstin <GSTIN>]")
 

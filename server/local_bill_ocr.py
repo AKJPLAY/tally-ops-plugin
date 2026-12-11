@@ -5,6 +5,7 @@ Local Zero-Token Bill OCR & Preprocessor (Windows CPU Optimized)
 - Printed Bill Photos -> RapidOCR (ONNX Runtime CPU, ~1-2s, 0 tokens)
 - Handwritten/Low-Confidence Photos -> Auto-crops/compresses to <90KB grayscale
   optimized image + returns local OCR hints to cut cloud Vision tokens by 60-75%.
+- Multi-company aware via local.env (TALLY_OWN_GSTINS, TALLY_OWN_NAMES).
 """
 
 import json
@@ -13,8 +14,50 @@ import re
 import sys
 import time
 
-OWN_GSTIN = "08ADEPJ1064C1Z2"
+_DEFAULT_OWN_GSTINS = ("08ADEPJ1064C1Z2",)
 _OCR_ENGINE = None
+
+
+def _load_local_env() -> None:
+    """Load per-PC overrides from ../local.env if not already in os.environ."""
+    plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env_path = os.path.join(plugin_root, "local.env")
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+def get_own_gstins() -> list:
+    """Return configured own GSTINs from TALLY_OWN_GSTINS (comma-separated) or default."""
+    _load_local_env()
+    raw = os.environ.get("TALLY_OWN_GSTINS", "").strip()
+    if raw:
+        items = [g.strip().upper() for g in raw.split(",") if g.strip()]
+        if items:
+            return items
+    return list(_DEFAULT_OWN_GSTINS)
+
+
+def get_own_names() -> list:
+    """Return configured own company names from TALLY_OWN_NAMES / TALLY_COMPANY."""
+    _load_local_env()
+    names = []
+    for key in ("TALLY_OWN_NAMES", "TALLY_COMPANY"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            for item in raw.split(","):
+                c = item.strip()
+                if c and c.lower() not in [n.lower() for n in names]:
+                    names.append(c)
+    return names
 
 
 def _get_ocr():
@@ -26,8 +69,11 @@ def _get_ocr():
 
 
 def _extract_fields(full_text: str) -> dict:
+    own_gstins = set(get_own_gstins())
+    own_names = get_own_names()
     gstins = sorted(set(re.findall(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", full_text.upper())))
-    other_gstins = [g for g in gstins if g != OWN_GSTIN]
+    own_matched = [g for g in gstins if g in own_gstins]
+    other_gstins = [g for g in gstins if g not in own_gstins]
 
     # Dates (DD-MM-YYYY, DD/MM/YYYY, DD-Mon-YY/YYYY)
     dates = re.findall(r"\b(?:\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4}|\d{1,2}[-/ ](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-/ ]\d{2,4})\b", full_text, re.IGNORECASE)
@@ -47,11 +93,19 @@ def _extract_fields(full_text: str) -> dict:
     # Amounts (numbers with commas or decimals)
     amt_candidates = re.findall(r"\b\d{1,3}(?:,\d{2,3})+(?:\.\d{2})?\b|\b\d{4,8}\.\d{2}\b", full_text)
 
-    # Bill direction heuristic
-    is_sales = bool(re.search(r"FOR\s*:?\s*JALA\s+ENGINEERING|JALA\s+ENGINEERING\s+WORKS\s*(?:\n|\s)*.*TAX\s+INVOICE", full_text[:600], re.IGNORECASE))
+    # Bill direction heuristic: check if own company name appears in top header before Buyer/Consignee
+    top_header = full_text[:600]
+    is_sales = False
+    for nm in own_names:
+        if re.search(rf"(?:FOR\s*:?\s*)?{re.escape(nm)}", top_header, re.IGNORECASE):
+            is_sales = True
+            break
+    if not is_sales:
+        is_sales = bool(re.search(r"FOR\s*:?\s*JALA\s+ENGINEERING|JALA\s+ENGINEERING\s+WORKS\s*(?:\n|\s)*.*TAX\s+INVOICE", top_header, re.IGNORECASE))
 
     return {
-        "own_gstin_found": OWN_GSTIN in gstins,
+        "own_gstin_found": bool(own_matched),
+        "own_gstins_matched": own_matched,
         "party_gstins": other_gstins,
         "all_gstins": gstins,
         "invoice_no_candidates": inv_matches[:5],
@@ -112,7 +166,6 @@ def extract_bill_local(file_path: str, prepare_fallback_image: bool = True) -> d
     confs = []
     if result:
         for item in result:
-            # item = [bbox, text, score]
             txt = str(item[1]).strip()
             sc = float(item[2])
             if txt:
@@ -123,8 +176,6 @@ def extract_bill_local(file_path: str, prepare_fallback_image: bool = True) -> d
     avg_conf = round(sum(confs) / len(confs), 3) if confs else 0.0
     fields = _extract_fields(full_text)
 
-    # Decide if local OCR is strong enough to skip cloud Vision completely!
-    # Strong printed bill: avg_conf >= 0.80, >= 15 text lines, and at least 1 amount or GSTIN found
     needs_fallback = (
         avg_conf < 0.80
         or len(lines) < 12

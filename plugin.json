@@ -1,12 +1,13 @@
 {
   "name": "tally-ops",
   "displayName": "TallyPrime Local Operations",
-  "description": "Zero-dependency local TallyPrime MCP server (27 tools) with company creation, GSTR-1 vs 3B mismatch & uncertain-voucher fixer, Rule 88A ITC set-off, Journal/Contra/Credit-Debit Note posting, Stock Item HSN/GST setup, GSTIN validator, and strict anti-error guardrails.",
+  "description": "Zero-dependency local TallyPrime MCP server (33 tools) with company creation, cold zip backups, GSTR-2B local reconciler, GSTR-1 vs 3B mismatch & batch uncertain-voucher fixer, Rule 88A ITC set-off, Receivables/Payables ageing, Ledger Statement & P&L/Balance Sheet summaries, multi-company OCR, JSONL audit trail, and strict anti-error guardrails.",
   "suggestedPrompts": [
     "Check TallyPrime connection and list loaded companies",
-    "Create a new company in TallyPrime and configure GST / F11 features",
-    "Audit GSTR-1 vs GSTR-3B mismatches and fix Uncertain Transactions to include them in return",
-    "Compute GST Rule 88A ITC set-off and post month-end adjustment journal",
-    "Import purchase bills from CSV or invoice photos into Tally"
+    "Take a cold zip backup of the active Tally company before bulk edits",
+    "Reconcile my downloaded GSTR-2B JSON/CSV against Tally Purchase Register",
+    "Audit GSTR-1 vs GSTR-3B mismatches and batch-fix Uncertain Transactions",
+    "Show Receivables ageing, Trial Balance, and P&L / Balance Sheet summary",
+    "Compute GST Rule 88A ITC set-off and post month-end adjustment journal"
   ]
 }
