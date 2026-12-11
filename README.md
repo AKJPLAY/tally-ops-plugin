@@ -1,62 +1,36 @@
-# TallyPrime Local Operations (`tally-ops`) — Antigravity Plugin (v2.1.1)
+# TallyPrime Local Operations (`tally-ops`) — Antigravity Plugin (v2.2.0)
 
-A portable, zero-dependency Antigravity plugin bundling a local TallyPrime MCP server, company creation & F11 configuration tools, offline `Company.900`/`.1800` disk inspector, GSTIN validator, 70:30 solar sales & purchase voucher importer, safe Master-ID alter/cancel tools, bank reconciliation & GST audit tools, local bill OCR, accounting skills, and safety rules.
+A portable, zero-dependency Antigravity plugin bundling a local TallyPrime MCP server (27 tools), company creation & F11 configuration, offline `Company.900`/`.1800` disk inspector, GSTIN validator, Stock Item + HSN/GST master tool, Journal/Contra/Credit-Debit Note/Purchase/70:30 Solar Sales voucher tools, GSTR-1 vs GSTR-3B mismatch & Uncertain Transactions fixer, Rule 88A ITC set-off engine, bank reconciliation, local bill OCR, accounting skills, and strict anti-error guardrails.
 
-## Bundled Local MCP Tools (`tally-local` v2.1.1 — 20 Tools)
-- **Connection & Company:** `tally_check_connection`, `tally_list_data_companies` *(offline `Company.900`/`.1800` name, GUID, format & blank-template detection)*, `tally_select_company`, `tally_launch`, `tally_get_company_details` *(live profile + F11 feature flags)*, `tally_create_company` *(native Windows UI `Alt+K → C` + port 9000 verification + XML F11/GST setup; headless `mode="clone"` with non-empty transaction guard; or `mode="import_zip"` for `.zip` company archives)*, `tally_configure_company_features` *(XML HTTP `ACTION="Alter"` for F11 features & GSTIN)*
-- **Validation & Masters:** `tally_validate_gstin`, `tally_list_ledgers` *(fast server-side `CHILDOF` group filter)*, `tally_get_stock_items` *(live `BASEUNITS` check)*, `tally_create_or_update_ledger` *(TallyPrime 7.x `LEDMAILINGDETAILS.LIST` + safe ledger rename)*
-- **Vouchers & Auditing:** `tally_get_voucher_summary`, `tally_get_bank_statement` *(live balance + duplicate detection)*, `tally_get_gst_summary` *(monthly Input vs Output GST audit)*
-- **Posting & Safe Alterations:** `tally_post_purchase_voucher`, `tally_post_sales_voucher` *(70:30 solar composite split + serial numbers + live `MissingQty==0` read-back)*, `tally_post_payment_receipt` *(with duplicate guard)*, `tally_alter_or_cancel_voucher` *(Cancel/Delete/ReassignParty with IRN & E-Way Bill safety lock)*, `tally_import_csv_purchases`
-- **Local OCR:** `tally_extract_bill_local` *(100% local CPU bill text/GSTIN/HSN extraction)*
-- Every tool supports an optional `company` override parameter and automatic XML control-char (`&#4;`) sanitization.
+## Bundled Local MCP Tools (`tally-local` v2.2.0 — 27 Tools)
+- **Connection & Company (7):** `tally_check_connection`, `tally_list_data_companies` *(offline `Company.900`/`.1800` name, GUID, format & blank-template detection)*, `tally_select_company`, `tally_launch`, `tally_get_company_details`, `tally_create_company` *(Windows UI `Alt+K → C`, headless `mode="clone"` with non-empty guard, or `mode="import_zip"`)*, `tally_configure_company_features`
+- **Validation & Masters (5):** `tally_validate_gstin`, `tally_list_ledgers`, `tally_get_stock_items`, `tally_create_or_update_ledger`, `tally_create_or_update_stock_item` *(TallyPrime 3.x–7.x `HSNDETAILS.LIST` + `GSTDETAILS.LIST` + auto-unit creation)*
+- **Vouchers, Auditing & GST Returns (6):** `tally_get_voucher_summary`, `tally_get_bank_statement`, `tally_get_gst_summary`, `tally_audit_gstr1_vs_3b` *(live `VchGSTStatusIsIncluded`/`IsUncertain`/`IsExcluded` scan + GSTR-1 vs 3B variance + root-cause diagnostics)*, `tally_fix_voucher_for_gst_return` *(Master-ID fixer to move Uncertain/Excluded vouchers into Included in Return with IRN/EWB lock + live read-back)*, `tally_compute_gst_setoff` *(Section 49 / Rule 88A ITC utilization + PMT-06 cash payable + optional auto-post Set-Off Journal)*
+- **Posting & Safe Alterations (8):** `tally_post_purchase_voucher`, `tally_post_sales_voucher`, `tally_post_payment_receipt`, `tally_post_journal_voucher` *(balanced multi-line Journal + GST Statutory Adjustments)*, `tally_post_contra_voucher` *(Cash/Bank Contra with duplicate guard)*, `tally_post_credit_debit_note` *(GST Credit Note & Debit Note with Original Invoice No/Date)*, `tally_alter_or_cancel_voucher`, `tally_import_csv_purchases`
+- **Local OCR (1):** `tally_extract_bill_local`
 
-## Creating or Installing a Company in TallyPrime (CLI & MCP Examples)
+## Quick CLI Examples
 ```powershell
-# Preview keystrokes & F11 XML without touching TallyPrime
-py -3 server/tally_mcp_server.py --cli create-company "ACME SOLAR PVT LTD" --state Rajasthan --fy 2026-04-01 --gstin 08AABCU9603R1ZM --dry-run
+# Audit GSTR-1 vs GSTR-3B mismatches & Uncertain Transactions
+py -3 server/tally_mcp_server.py --cli gstr1-3b-audit 2026-04-01 2026-11-30
 
-# Create company live in TallyPrime (ensure TallyPrime is on Gateway of Tally)
-py -3 server/tally_mcp_server.py --cli create-company "ACME SOLAR PVT LTD" --state Rajasthan --fy 2026-04-01 --gstin 08AABCU9603R1ZM
+# Compute legal GST Rule 88A ITC Set-Off & Cash Payable (PMT-06)
+py -3 server/tally_mcp_server.py --cli gst-setoff 2026-04-01 2026-11-30
 
-# Install a Tally company .zip archive (e.g. TallyPrime_Demo.zip) into the next free folder
-py -3 server/tally_mcp_server.py --cli create-company "Demo" --mode import_zip --zip C:\path\to\TallyPrime_Demo.zip
+# Preview creating a new Tally company
+py -3 server/tally_mcp_server.py --cli create-company "ACME SOLAR PVT LTD" --state Rajasthan --fy 2026-04-01 --dry-run
 
-# Inspect live company profile & F11 features
-py -3 server/tally_mcp_server.py --cli company-info "ACME SOLAR PVT LTD"
+# Run full unit test suite (zero warnings)
+py -3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
 ## Syncing Across Multiple PCs (GitHub Private Repo)
-
-### First-Time Setup on Primary PC
-1. Install Git if not already installed: `winget install Git.Git`
-2. Create a **Private** repository on GitHub (e.g. `tally-ops-plugin`).
-3. Inside `C:\Users\<YourUser>\.gemini\config\plugins\tally-ops\`:
-   ```powershell
-   git init -b main
-   git add .
-   git commit -m "Initial tally-ops plugin"
-   git remote add origin https://github.com/<your-username>/tally-ops-plugin.git
-   git push -u origin main
-   ```
-   *(Note: `local.env` is git-ignored so each PC keeps its own company & Tally path.)*
-
-### Installing on Another PC (e.g. Chomu Office PC)
-1. Ensure **Python 3** (`py -3`) and **Git** are installed.
-2. Clone directly into Antigravity's plugins folder:
-   ```powershell
-   git clone https://github.com/<your-username>/tally-ops-plugin.git "$env:USERPROFILE\.gemini\config\plugins\tally-ops"
-   ```
-3. Copy `local.env.example` to `local.env` and set that PC's `TALLY_COMPANY` (optional).
-4. Open Antigravity → **Customizations → Plugins** → verify `TallyPrime Local Operations` is enabled!
-
-### Updating Any PC Later
-Whenever new MCP tools or skills are added on one PC and pushed to GitHub, update any other PC in 2 seconds:
 ```powershell
+# Install on a new PC
+git clone https://github.com/<your-username>/tally-ops-plugin.git "$env:USERPROFILE\.gemini\config\plugins\tally-ops"
+
+# Update any PC later
 cd "$env:USERPROFILE\.gemini\config\plugins\tally-ops"
 git pull
 ```
-
-## Running Local Unit Tests
-```powershell
-py -3 -m unittest discover -s tests -v
-```
+*(Note: `local.env` is git-ignored so each PC keeps its own `TALLY_COMPANY` & Tally paths.)*

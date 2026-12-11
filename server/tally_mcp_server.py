@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.1.1
+Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.2.0
 Talks directly to TallyPrime XML HTTP Server (default http://127.0.0.1:9000).
 All Tally operations, GSTIN validation, duplicate checks, 70:30 solar sales
 invoices, safe Master-ID alter/cancel, bank reconciliation, GST audits, and
@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-SERVER_VERSION = "2.1.1"
+SERVER_VERSION = "2.2.0"
 
 
 def _load_local_env() -> None:
@@ -2358,6 +2358,1034 @@ def tool_import_csv_purchases(
     }
 
 
+
+# ---------------------------------------------------------------------------
+# Accounting & GST Return Tools (Journal, Contra, CN/DN, Stock+HSN,
+# GSTR-1 vs 3B Audit, Uncertain Voucher Fixer, Rule 88A ITC Set-Off)
+# ---------------------------------------------------------------------------
+
+VALID_GST_ADJUSTMENTS = {
+    "",
+    "None",
+    "ITC Set-off",
+    "Reversal of Input Tax Credit",
+    "Increase of Tax Liability",
+    "Decrease of Tax Liability",
+    "Increase of Input Tax Credit",
+    "Increase of Tax Liability & Input Tax Credit",
+    "Refund",
+}
+
+
+def tool_post_journal_voucher(
+    date: str,
+    entries: list,
+    narration: str = "",
+    voucher_number: str = "",
+    gst_adjustment_type: str = "",
+    gst_nature_of_return: str = "",
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Post a balanced multi-line Journal Voucher (standard accounting or GST Statutory
+    Adjustment such as ITC Reversal, ITC Set-off, Increase/Decrease Tax Liability).
+    Each entry dict: {"ledger": str, "amount": float, "drcr": "Dr"|"Cr", "bill_ref": str (opt), "cost_centre": str (opt)}
+    """
+    if not isinstance(entries, list) or len(entries) < 2:
+        raise ValueError("Journal voucher requires at least 2 entries (Dr and Cr).")
+
+    adj = (gst_adjustment_type or "").strip()
+    if adj not in VALID_GST_ADJUSTMENTS:
+        raise ValueError(
+            f"Unsupported gst_adjustment_type '{adj}'. Allowed: {sorted(VALID_GST_ADJUSTMENTS - {''})}"
+        )
+
+    dt = norm_date(date)
+    total_dr = 0.0
+    total_cr = 0.0
+    ent_xmls = []
+    first_dr_ledger = ""
+
+    for idx, row in enumerate(entries, 1):
+        lname = (row.get("ledger") or "").strip()
+        if not lname:
+            raise ValueError(f"Entry #{idx} is missing 'ledger'.")
+        amt = round(float(row.get("amount") or 0.0), 2)
+        if amt <= 0:
+            raise ValueError(f"Entry #{idx} ('{lname}') must have amount > 0.")
+        drcr = (row.get("drcr") or "").strip().lower()
+        if drcr not in ("dr", "cr"):
+            raise ValueError(f"Entry #{idx} ('{lname}') drcr must be 'Dr' or 'Cr'.")
+
+        if drcr == "dr":
+            total_dr += amt
+            signed = -amt
+            deemed = "Yes"
+            if not first_dr_ledger:
+                first_dr_ledger = lname
+        else:
+            total_cr += amt
+            signed = amt
+            deemed = "No"
+
+        bill_xml = ""
+        bill_ref = (row.get("bill_ref") or "").strip()
+        if bill_ref:
+            bill_type = (row.get("bill_type") or "Agst Ref").strip()
+            bill_xml = (
+                "<BILLALLOCATIONS.LIST>"
+                f"<NAME>{xml_escape(bill_ref)}</NAME>"
+                f"<BILLTYPE>{xml_escape(bill_type)}</BILLTYPE>"
+                f"<AMOUNT>{fmt_amt(signed)}</AMOUNT>"
+                "</BILLALLOCATIONS.LIST>"
+            )
+
+        cc_xml = ""
+        cc_name = (row.get("cost_centre") or "").strip()
+        if cc_name:
+            cc_xml = (
+                "<CATEGORYALLOCATIONS.LIST>"
+                "<CATEGORY>Primary Cost Category</CATEGORY>"
+                "<ISDEEMEDPOSITIVE>" + deemed + "</ISDEEMEDPOSITIVE>"
+                "<COSTCENTREALLOCATIONS.LIST>"
+                f"<NAME>{xml_escape(cc_name)}</NAME>"
+                f"<AMOUNT>{fmt_amt(signed)}</AMOUNT>"
+                "</COSTCENTREALLOCATIONS.LIST>"
+                "</CATEGORYALLOCATIONS.LIST>"
+            )
+
+        ent_xmls.append(
+            "<ALLLEDGERENTRIES.LIST>"
+            f"<LEDGERNAME>{xml_escape(lname)}</LEDGERNAME>"
+            f"<ISDEEMEDPOSITIVE>{deemed}</ISDEEMEDPOSITIVE>"
+            f"<AMOUNT>{fmt_amt(signed)}</AMOUNT>"
+            f"{bill_xml}{cc_xml}"
+            "</ALLLEDGERENTRIES.LIST>"
+        )
+
+    diff = round(total_dr - total_cr, 2)
+    if abs(diff) >= 0.01:
+        raise ValueError(
+            f"Journal voucher is unbalanced: Total Dr ({total_dr:.2f}) != Total Cr ({total_cr:.2f}), diff={diff:.2f}."
+        )
+
+    vno_tag = f"<VOUCHERNUMBER>{xml_escape(voucher_number.strip())}</VOUCHERNUMBER>" if voucher_number.strip() else ""
+    stat_tags = ""
+    if adj and adj != "None":
+        if adj == "ITC Set-off":
+            stat_tags = (
+                "<VCHSTATUSTAXADJUSTMENT>Default</VCHSTATUSTAXADJUSTMENT>"
+            )
+        else:
+            ret_tag = (
+                f"<GSTNATUREOFRETURN>{xml_escape(gst_nature_of_return.strip())}</GSTNATUREOFRETURN>"
+                if gst_nature_of_return.strip()
+                else ""
+            )
+            stat_tags = (
+                "<STATADJUSTMENTTYPE>GST</STATADJUSTMENTTYPE>"
+                f"<TAXADJUSTMENT>{xml_escape(adj)}</TAXADJUSTMENT>"
+                f"<VCHSTATUSTAXADJUSTMENT>{xml_escape(adj)}</VCHSTATUSTAXADJUSTMENT>"
+                f"{ret_tag}"
+            )
+
+    nar_clean = (narration or (f"GST {adj}" if adj and adj != "None" else "Journal Adjustment")).strip()
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
+        '<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        '<VOUCHER VCHTYPE="Journal" ACTION="Create" OBJVIEW="Accounting Voucher View">'
+        f"<DATE>{dt}</DATE><EFFECTIVEDATE>{dt}</EFFECTIVEDATE>"
+        "<VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>"
+        "<PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>"
+        f"{vno_tag}{stat_tags}"
+        f"<PARTYLEDGERNAME>{xml_escape(first_dr_ledger)}</PARTYLEDGERNAME>"
+        f"<NARRATION>{xml_escape(nar_clean)}</NARRATION>"
+        f"{''.join(ent_xmls)}"
+        "</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "company": company or SELECTED_COMPANY or "(active)",
+            "date": dt,
+            "total_dr": round(total_dr, 2),
+            "total_cr": round(total_cr, 2),
+            "gst_adjustment_type": adj or "None",
+            "xml": env,
+        }
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "voucher_type": "Journal",
+        "date": dt,
+        "total_dr": round(total_dr, 2),
+        "total_cr": round(total_cr, 2),
+        "gst_adjustment_type": adj or "None",
+        "result": res,
+    }
+
+
+def tool_post_contra_voucher(
+    date: str,
+    from_ledger: str,
+    to_ledger: str,
+    amount: float,
+    narration: str = "",
+    check_duplicate: bool = True,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Post a Contra voucher (Cash <-> Bank or Bank <-> Bank transfer).
+    from_ledger is Credited (+amount), to_ledger is Debited (-amount).
+    """
+    f_led = (from_ledger or "").strip()
+    t_led = (to_ledger or "").strip()
+    amt = round(float(amount or 0.0), 2)
+    if not f_led or not t_led:
+        raise ValueError("Both 'from_ledger' and 'to_ledger' are required.")
+    if f_led.lower() == t_led.lower():
+        raise ValueError("'from_ledger' and 'to_ledger' cannot be the same ledger.")
+    if amt <= 0:
+        raise ValueError("'amount' must be greater than 0.")
+
+    dt = norm_date(date)
+
+    if check_duplicate and not dry_run:
+        chk_xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>DupContra</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}<SVFROMDATE>{dt}</SVFROMDATE><SVTODATE>{dt}</SVTODATE></STATICVARIABLES>
+    <TDL><TDLMESSAGE><COLLECTION NAME="DupContra"><TYPE>Voucher</TYPE>
+      <FETCH>MasterID, Date, VoucherTypeName, IsCancelled, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount</FETCH>
+    </COLLECTION></TDLMESSAGE></TDL>
+  </DESC></BODY></ENVELOPE>"""
+        root = parse_xml_safe(tally_post(chk_xml, timeout=15))
+        for v in root.findall(".//VOUCHER"):
+            if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+                continue
+            if (v.findtext("VOUCHERTYPENAME") or "").strip().lower() != "contra":
+                continue
+            if (v.findtext("DATE") or "").strip() != dt:
+                continue
+            led_map = {
+                (e.findtext("LEDGERNAME") or "").strip().lower(): float(e.findtext("AMOUNT") or 0.0)
+                for e in v.findall("ALLLEDGERENTRIES.LIST")
+            }
+            if (
+                f_led.lower() in led_map
+                and t_led.lower() in led_map
+                and abs(abs(led_map[t_led.lower()]) - amt) < 0.01
+            ):
+                return {
+                    "skipped_duplicate": True,
+                    "existing_master_id": (v.findtext("MASTERID") or "").strip(),
+                    "date": dt,
+                    "from_ledger": f_led,
+                    "to_ledger": t_led,
+                    "amount": amt,
+                }
+
+    nar = (narration or f"Contra transfer {f_led} to {t_led}").strip()
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
+        '<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        '<VOUCHER VCHTYPE="Contra" ACTION="Create" OBJVIEW="Accounting Voucher View">'
+        f"<DATE>{dt}</DATE><EFFECTIVEDATE>{dt}</EFFECTIVEDATE>"
+        "<VOUCHERTYPENAME>Contra</VOUCHERTYPENAME>"
+        "<PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>"
+        f"<PARTYLEDGERNAME>{xml_escape(t_led)}</PARTYLEDGERNAME>"
+        f"<NARRATION>{xml_escape(nar)}</NARRATION>"
+        "<ALLLEDGERENTRIES.LIST>"
+        f"<LEDGERNAME>{xml_escape(t_led)}</LEDGERNAME>"
+        "<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>"
+        f"<AMOUNT>{fmt_amt(-amt)}</AMOUNT>"
+        "</ALLLEDGERENTRIES.LIST>"
+        "<ALLLEDGERENTRIES.LIST>"
+        f"<LEDGERNAME>{xml_escape(f_led)}</LEDGERNAME>"
+        "<ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>"
+        f"<AMOUNT>{fmt_amt(amt)}</AMOUNT>"
+        "</ALLLEDGERENTRIES.LIST>"
+        "</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+    if dry_run:
+        return {"dry_run": True, "date": dt, "from_ledger": f_led, "to_ledger": t_led, "amount": amt, "xml": env}
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "voucher_type": "Contra",
+        "date": dt,
+        "from_ledger": f_led,
+        "to_ledger": t_led,
+        "amount": amt,
+        "result": res,
+    }
+
+
+def tool_post_credit_debit_note(
+    voucher_type: str,
+    date: str,
+    party_name: str,
+    note_number: str,
+    taxable_amount: float,
+    account_ledger: str = "",
+    cgst_amount: float = 0.0,
+    sgst_amount: float = 0.0,
+    igst_amount: float = 0.0,
+    round_off: float = 0.0,
+    cgst_ledger: str = "",
+    sgst_ledger: str = "",
+    igst_ledger: str = "",
+    round_off_ledger: str = "Round Off",
+    original_invoice_no: str = "",
+    original_invoice_date: str = "",
+    reason: str = "01-Sales Return",
+    party_gstin: str = "",
+    state: str = "Rajasthan",
+    place_of_supply: str = "",
+    gst_reg_type: str = "",
+    narration: str = "",
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Post a GST Credit Note (Sales Return) or Debit Note (Purchase Return) in
+    Accounting Voucher mode with Original Invoice No/Date, GST Reason, and
+    validated Party GSTIN / Place of Supply so it lands cleanly in GSTR-1 / 3B.
+    """
+    vt = (voucher_type or "").strip()
+    if vt not in ("Credit Note", "Debit Note"):
+        raise ValueError("voucher_type must be 'Credit Note' or 'Debit Note'.")
+
+    dt = norm_date(date)
+    party_clean = (party_name or "").strip()
+    if not party_clean:
+        raise ValueError("'party_name' is required.")
+
+    taxable = round(float(taxable_amount or 0.0), 2)
+    if taxable <= 0:
+        raise ValueError("'taxable_amount' must be > 0.")
+    cgst = round(float(cgst_amount or 0.0), 2)
+    sgst = round(float(sgst_amount or 0.0), 2)
+    igst = round(float(igst_amount or 0.0), 2)
+    roff = round(float(round_off or 0.0), 2)
+    total = round(taxable + cgst + sgst + igst + roff, 2)
+
+    gstin_clean = (party_gstin or "").strip().upper()
+    if gstin_clean:
+        gv = validate_gstin(gstin_clean)
+        if not gv["valid"]:
+            raise ValueError(f"GSTIN checksum failed for '{gstin_clean}': {gv}")
+        if not state and gv["state_name"] != "Unknown":
+            state = gv["state_name"]
+
+    st_clean = (state or "Rajasthan").strip()
+    pos_clean = (place_of_supply or st_clean).strip()
+    reg_clean = (gst_reg_type or ("Regular" if gstin_clean else "Unregistered/Consumer")).strip()
+
+    is_credit_note = (vt == "Credit Note")
+    acc_led = (account_ledger or ("Sales" if is_credit_note else "Purchases")).strip()
+    cgst_led = (cgst_ledger or ("Output CGST" if is_credit_note else "Input CGST")).strip()
+    sgst_led = (sgst_ledger or ("Output SGST" if is_credit_note else "Input SGST")).strip()
+    igst_led = (igst_ledger or ("Output IGST" if is_credit_note else "Input IGST")).strip()
+
+    # Credit Note (Sales Return): Party Cr (+total), Sales/Tax Dr (-amt)
+    # Debit Note (Purchase Return): Party Dr (-total), Purchase/Tax Cr (+amt)
+    party_amt = total if is_credit_note else -total
+    party_deemed = "No" if is_credit_note else "Yes"
+    sign = -1 if is_credit_note else 1
+    opp_deemed = "Yes" if is_credit_note else "No"
+
+    ref_name = (original_invoice_no or note_number or dt).strip()
+    entries = [
+        "<ALLLEDGERENTRIES.LIST>"
+        f"<LEDGERNAME>{xml_escape(party_clean)}</LEDGERNAME>"
+        f"<ISDEEMEDPOSITIVE>{party_deemed}</ISDEEMEDPOSITIVE>"
+        "<ISPARTYLEDGER>Yes</ISPARTYLEDGER>"
+        f"<AMOUNT>{fmt_amt(party_amt)}</AMOUNT>"
+        "<BILLALLOCATIONS.LIST>"
+        f"<NAME>{xml_escape(ref_name)}</NAME>"
+        "<BILLTYPE>Agst Ref</BILLTYPE>"
+        f"<AMOUNT>{fmt_amt(party_amt)}</AMOUNT>"
+        "</BILLALLOCATIONS.LIST>"
+        "</ALLLEDGERENTRIES.LIST>",
+        "<ALLLEDGERENTRIES.LIST>"
+        f"<LEDGERNAME>{xml_escape(acc_led)}</LEDGERNAME>"
+        f"<ISDEEMEDPOSITIVE>{opp_deemed}</ISDEEMEDPOSITIVE>"
+        f"<AMOUNT>{fmt_amt(sign * taxable)}</AMOUNT>"
+        "</ALLLEDGERENTRIES.LIST>",
+    ]
+    for tax_amt, tax_led in ((cgst, cgst_led), (sgst, sgst_led), (igst, igst_led)):
+        if abs(tax_amt) >= 0.01:
+            entries.append(
+                "<ALLLEDGERENTRIES.LIST>"
+                f"<LEDGERNAME>{xml_escape(tax_led)}</LEDGERNAME>"
+                f"<ISDEEMEDPOSITIVE>{opp_deemed}</ISDEEMEDPOSITIVE>"
+                f"<AMOUNT>{fmt_amt(sign * tax_amt)}</AMOUNT>"
+                "</ALLLEDGERENTRIES.LIST>"
+            )
+    if abs(roff) >= 0.005:
+        r_signed = sign * roff
+        r_deemed = "Yes" if r_signed < 0 else "No"
+        entries.append(
+            "<ALLLEDGERENTRIES.LIST>"
+            f"<LEDGERNAME>{xml_escape(round_off_ledger)}</LEDGERNAME>"
+            f"<ISDEEMEDPOSITIVE>{r_deemed}</ISDEEMEDPOSITIVE>"
+            f"<AMOUNT>{fmt_amt(r_signed)}</AMOUNT>"
+            "</ALLLEDGERENTRIES.LIST>"
+        )
+
+    orig_tags = ""
+    if original_invoice_no.strip():
+        orig_tags += f"<REFERENCE>{xml_escape(original_invoice_no.strip())}</REFERENCE>"
+        orig_tags += f"<ORIGINALINVOICENO>{xml_escape(original_invoice_no.strip())}</ORIGINALINVOICENO>"
+    if original_invoice_date.strip():
+        odt = norm_date(original_invoice_date)
+        orig_tags += f"<REFERENCEDATE>{odt}</REFERENCEDATE><ORIGINALINVOICEDATE>{odt}</ORIGINALINVOICEDATE>"
+    if reason.strip():
+        orig_tags += f"<GSTREASONFORISSUINGNOTE>{xml_escape(reason.strip())}</GSTREASONFORISSUINGNOTE>"
+
+    gstin_tags = (
+        f"<PARTYGSTIN>{gstin_clean}</PARTYGSTIN><CONSIGNEEGSTIN>{gstin_clean}</CONSIGNEEGSTIN>"
+        if gstin_clean
+        else ""
+    )
+    nar = (narration or f"{vt} #{note_number} agst {original_invoice_no or 'invoice'} ({reason})").strip()
+
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
+        '<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        f'<VOUCHER VCHTYPE="{xml_escape(vt)}" ACTION="Create" OBJVIEW="Accounting Voucher View">'
+        f"<DATE>{dt}</DATE><EFFECTIVEDATE>{dt}</EFFECTIVEDATE>"
+        f"<VOUCHERTYPENAME>{xml_escape(vt)}</VOUCHERTYPENAME>"
+        "<PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>"
+        f"<VOUCHERNUMBER>{xml_escape(note_number.strip())}</VOUCHERNUMBER>"
+        f"{orig_tags}"
+        f"<PARTYLEDGERNAME>{xml_escape(party_clean)}</PARTYLEDGERNAME>"
+        f"<PARTYNAME>{xml_escape(party_clean)}</PARTYNAME>"
+        "<COUNTRYOFRESIDENCE>India</COUNTRYOFRESIDENCE>"
+        f"<STATENAME>{xml_escape(st_clean)}</STATENAME>"
+        f"<PLACEOFSUPPLY>{xml_escape(pos_clean)}</PLACEOFSUPPLY>"
+        f"<CONSIGNEESTATENAME>{xml_escape(pos_clean)}</CONSIGNEESTATENAME>"
+        f"<GSTREGISTRATIONTYPE>{xml_escape(reg_clean)}</GSTREGISTRATIONTYPE>"
+        f"{gstin_tags}"
+        f"<NARRATION>{xml_escape(nar)}</NARRATION>"
+        f"{''.join(entries)}"
+        "</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+    if dry_run:
+        return {"dry_run": True, "voucher_type": vt, "date": dt, "total": total, "xml": env}
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "voucher_type": vt,
+        "note_number": note_number.strip(),
+        "date": dt,
+        "party_name": party_clean,
+        "total": total,
+        "result": res,
+    }
+
+
+def tool_create_or_update_stock_item(
+    name: str,
+    base_unit: str = "NOS",
+    group: str = "",
+    action: str = "Create",
+    hsn_code: str = "",
+    hsn_description: str = "",
+    gst_rate: float = None,
+    taxability: str = "Taxable",
+    gst_applicable: str = "Applicable",
+    applicable_from: str = "",
+    create_unit_if_missing: bool = True,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Create or alter a TallyPrime 3.x-7.x StockItem with valid BASEUNITS,
+    HSNDETAILS.LIST, and GSTDETAILS.LIST (CGST/SGST/IGST rates) to prevent
+    MissingQty and Uncertain GST Transactions.
+    """
+    clean_name = (name or "").strip()
+    unit_clean = (base_unit or "").strip()
+    if not clean_name:
+        raise ValueError("'name' is required.")
+    if not unit_clean or "not applicable" in unit_clean.lower():
+        raise ValueError("A valid 'base_unit' (e.g. 'NOS', 'PCS', 'SET', 'KGS') is required; never 'Not Applicable'.")
+
+    act = "Alter" if (action or "").strip().lower() == "alter" else "Create"
+    app_from = norm_date(applicable_from) if applicable_from else _default_indian_fy_start()
+    tax_clean = (taxability or "Taxable").strip()
+    if tax_clean not in ("Taxable", "Exempt", "Nil Rated", "Non-GST"):
+        raise ValueError("taxability must be 'Taxable', 'Exempt', 'Nil Rated', or 'Non-GST'.")
+
+    unit_msg = ""
+    if create_unit_if_missing:
+        unit_msg = (
+            '<TALLYMESSAGE xmlns:UDF="TallyUDF">'
+            f'<UNIT NAME="{xml_escape(unit_clean)}" ACTION="Create">'
+            f"<NAME>{xml_escape(unit_clean)}</NAME>"
+            "<ISSIMPLEUNIT>Yes</ISSIMPLEUNIT>"
+            "</UNIT></TALLYMESSAGE>"
+        )
+
+    parts = [
+        f'<NAME.LIST TYPE="String"><NAME>{xml_escape(clean_name)}</NAME></NAME.LIST>',
+        f"<BASEUNITS>{xml_escape(unit_clean)}</BASEUNITS>",
+    ]
+    if group.strip():
+        parts.append(f"<PARENT>{xml_escape(group.strip())}</PARENT>")
+
+    if gst_applicable.strip().lower() == "not applicable":
+        parts.append("<GSTAPPLICABLE>&#4; Not Applicable</GSTAPPLICABLE>")
+    else:
+        parts.append("<GSTAPPLICABLE>&#4; Applicable</GSTAPPLICABLE>")
+
+    if hsn_code.strip():
+        parts.append(
+            "<HSNDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFHSNDETAILS>Specify Details Here</SRCOFHSNDETAILS>"
+            f"<HSNCODE>{xml_escape(hsn_code.strip())}</HSNCODE>"
+            f"<HSN>{xml_escape((hsn_description or clean_name).strip())}</HSN>"
+            "</HSNDETAILS.LIST>"
+        )
+
+    if gst_rate is not None:
+        igst_r = round(float(gst_rate), 2)
+        half_r = round(igst_r / 2.0, 2)
+        parts.append(
+            "<GSTDETAILS.LIST>"
+            f"<APPLICABLEFROM>{app_from}</APPLICABLEFROM>"
+            "<SRCOFGSTDETAILS>Specify Details Here</SRCOFGSTDETAILS>"
+            "<CALCULATIONTYPE>On Value</CALCULATIONTYPE>"
+            f"<TAXABILITY>{xml_escape(tax_clean)}</TAXABILITY>"
+            "<ISREVERSECHARGEAPPLICABLE>No</ISREVERSECHARGEAPPLICABLE>"
+            "<ISNONGSTGOODS>" + ("Yes" if tax_clean == "Non-GST" else "No") + "</ISNONGSTGOODS>"
+            "<GSTINELIGIBLEITC>No</GSTINELIGIBLEITC>"
+            "<STATEWISEDETAILS.LIST>"
+            "<STATENAME>&#4; Any</STATENAME>"
+            "<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE>"
+            f"<GSTRATE>{half_r}</GSTRATE></RATEDETAILS.LIST>"
+            "<RATEDETAILS.LIST><GSTRATEDUTYHEAD>SGST/UTGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE>"
+            f"<GSTRATE>{half_r}</GSTRATE></RATEDETAILS.LIST>"
+            "<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE>"
+            f"<GSTRATE>{igst_r}</GSTRATE></RATEDETAILS.LIST>"
+            "</STATEWISEDETAILS.LIST>"
+            "</GSTDETAILS.LIST>"
+        )
+
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('All Masters', company)}"
+        f"<REQUESTDATA>{unit_msg}"
+        '<TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        f'<STOCKITEM NAME="{xml_escape(clean_name)}" ACTION="{act}">'
+        f"{''.join(parts)}</STOCKITEM></TALLYMESSAGE>"
+        "</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+    if dry_run:
+        return {"dry_run": True, "stock_item": clean_name, "base_unit": unit_clean, "hsn_code": hsn_code, "gst_rate": gst_rate, "xml": env}
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "stock_item": clean_name,
+        "action": act,
+        "base_unit": unit_clean,
+        "hsn_code": hsn_code.strip(),
+        "gst_rate": gst_rate,
+        "result": res,
+    }
+
+
+def tool_audit_gstr1_vs_3b(
+    from_date: str,
+    to_date: str,
+    home_state: str = "",
+    company: str = "",
+) -> dict:
+    """
+    Live GSTR-1 vs GSTR-3B reconciliation & Uncertain/Excluded Transactions scanner.
+    Fetches live TallyPrime VchGSTStatusIsIncluded / IsUncertain / IsExcluded flags
+    and diagnoses exact root causes (invalid GSTIN, missing Place of Supply/State,
+    intra-state vs inter-state tax mismatch, missing registration type) with
+    actionable fix hints for tally_fix_voucher_for_gst_return.
+    """
+    fd = norm_date(from_date)
+    td = norm_date(to_date)
+
+    resolved_home = (home_state or "").strip()
+    if not resolved_home:
+        try:
+            cmp_info = tool_get_company_details(company=company)
+            resolved_home = (cmp_info.get("state") or "").strip()
+        except Exception:
+            resolved_home = "Rajasthan"
+
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>GstAuditVch</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      {_sv_company_tag(company)}
+      <SVFROMDATE>{fd}</SVFROMDATE>
+      <SVTODATE>{td}</SVTODATE>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="GstAuditVch">
+        <TYPE>Voucher</TYPE>
+        <FETCH>MasterID, Date, VoucherTypeName, VoucherNumber, PartyLedgerName, PartyGSTIN, StateName, PlaceOfSupply, CountryOfResidence, GSTRegistrationType, IsCancelled, IsOptional, VchGSTStatusIsIncluded, VchGSTStatusIsUncertain, VchGSTStatusIsExcluded, VchGSTStatusIsApplicable, GSTReasonForRejection, AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, LedgerEntries.LedgerName, LedgerEntries.Amount</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    root = parse_xml_safe(tally_post(xml, timeout=30))
+
+    gstr1_included = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0, "count": 0}
+    gstr1_uncertain = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0, "count": 0}
+    gstr3b_output_all = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0}
+    gstr3b_input_itc = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0}
+    uncertain_vouchers = []
+    home_l = resolved_home.lower()
+
+    for v in root.findall(".//VOUCHER"):
+        if (v.findtext("ISCANCELLED") or "").strip().lower() == "yes":
+            continue
+        if (v.findtext("ISOPTIONAL") or "").strip().lower() == "yes":
+            continue
+        dt = (v.findtext("DATE") or "").strip()
+        if dt < fd or dt > td:
+            continue
+
+        vt = (v.findtext("VOUCHERTYPENAME") or "").strip()
+        vtu = vt.upper()
+        is_outward = ("SALES" in vtu) or ("CREDIT NOTE" in vtu)
+        is_inward = ("PURCHASE" in vtu) or ("DEBIT NOTE" in vtu)
+        is_journal = ("JOURNAL" in vtu)
+        if not (is_outward or is_inward or is_journal):
+            continue
+
+        entries = v.findall("ALLLEDGERENTRIES.LIST") or v.findall("LEDGERENTRIES.LIST")
+        v_tax = {"IGST": 0.0, "CGST": 0.0, "SGST": 0.0}
+        for e in entries:
+            head = _classify_gst_head(e.findtext("LEDGERNAME") or "")
+            if not head:
+                continue
+            amt = float(e.findtext("AMOUNT") or 0.0)
+            if abs(amt) < 0.005:
+                continue
+            if is_outward:
+                # Sales: tax Cr (+amt); Credit Note: tax Dr (-amt) -> net outward tax = amt
+                v_tax[head] += amt
+            elif is_inward:
+                # Purchase: tax Dr (-amt); Debit Note: tax Cr (+amt) -> net ITC = -amt
+                v_tax[head] += -amt
+            else:
+                v_tax[head] += -amt
+
+        has_gst = any(abs(val) >= 0.01 for val in v_tax.values())
+        is_inc = (v.findtext("VCHGSTSTATUSISINCLUDED") or "").strip().lower()
+        is_unc = (v.findtext("VCHGSTSTATUSISUNCERTAIN") or "").strip().lower()
+        is_exc = (v.findtext("VCHGSTSTATUSISEXCLUDED") or "").strip().lower()
+
+        if is_outward:
+            for h in ("IGST", "CGST", "SGST"):
+                gstr3b_output_all[h] += v_tax[h]
+            if is_unc == "yes" or is_exc == "yes":
+                gstr1_uncertain["count"] += 1
+                for h in ("IGST", "CGST", "SGST"):
+                    gstr1_uncertain[h] += v_tax[h]
+            else:
+                gstr1_included["count"] += 1
+                for h in ("IGST", "CGST", "SGST"):
+                    gstr1_included[h] += v_tax[h]
+        elif is_inward:
+            for h in ("IGST", "CGST", "SGST"):
+                gstr3b_input_itc[h] += v_tax[h]
+        elif is_journal and has_gst:
+            for h in ("IGST", "CGST", "SGST"):
+                gstr3b_input_itc[h] += v_tax[h]
+
+        if not (is_outward or is_inward):
+            continue
+
+        # Run deterministic diagnostic checks on every outward/inward GST voucher
+        mid = (v.findtext("MASTERID") or "").strip()
+        vno = (v.findtext("VOUCHERNUMBER") or "").strip()
+        party = (v.findtext("PARTYLEDGERNAME") or "").strip()
+        pgstin = (v.findtext("PARTYGSTIN") or "").strip().upper()
+        st = (v.findtext("STATENAME") or "").strip()
+        pos = (v.findtext("PLACEOFSUPPLY") or "").strip()
+        reg = (v.findtext("GSTREGISTRATIONTYPE") or "").strip()
+        rej = (v.findtext("GSTREASONFORREJECTION") or "").strip()
+
+        issues = []
+        suggested_fix = {"master_id": mid, "date": dt}
+        if is_unc == "yes":
+            issues.append(f"TALLY_FLAGGED_UNCERTAIN{(': ' + rej) if rej else ''}")
+        if is_exc == "yes" and has_gst:
+            issues.append("TALLY_FLAGGED_EXCLUDED_WITH_GST")
+
+        gstin_state = ""
+        if pgstin:
+            gv = validate_gstin(pgstin)
+            if not gv["valid"]:
+                issues.append(f"INVALID_GSTIN ({pgstin})")
+            else:
+                gstin_state = gv["state_name"]
+                if reg and "unregistered" in reg.lower():
+                    issues.append("UNREGISTERED_TYPE_WITH_VALID_GSTIN")
+                    suggested_fix["gst_reg_type"] = "Regular"
+        elif reg and reg.lower() in ("regular", "composition"):
+            issues.append(f"MISSING_GSTIN_FOR_{reg.upper()}_PARTY")
+
+        if has_gst and not pos and not st:
+            issues.append("MISSING_STATE_AND_PLACE_OF_SUPPLY")
+            suggested_fix["state"] = gstin_state or resolved_home
+            suggested_fix["place_of_supply"] = gstin_state or resolved_home
+        elif has_gst and not pos:
+            issues.append("MISSING_PLACE_OF_SUPPLY")
+            suggested_fix["place_of_supply"] = st or gstin_state or resolved_home
+
+        if has_gst and not reg:
+            issues.append("MISSING_GST_REGISTRATION_TYPE")
+            suggested_fix["gst_reg_type"] = "Regular" if pgstin else "Unregistered/Consumer"
+
+        eff_pos = (pos or st or gstin_state).strip().lower()
+        if eff_pos and home_l:
+            is_inter = (eff_pos != home_l)
+            has_cgst_sgst = (abs(v_tax["CGST"]) >= 0.01 or abs(v_tax["SGST"]) >= 0.01)
+            has_igst = (abs(v_tax["IGST"]) >= 0.01)
+            if is_inter and has_cgst_sgst:
+                issues.append(f"INTERSTATE_PARTY_CHARGED_CGST_SGST (Home={resolved_home}, POS={pos or st})")
+            elif (not is_inter) and has_igst:
+                issues.append(f"INTRASTATE_PARTY_CHARGED_IGST (Home={resolved_home}, POS={pos or st})")
+
+        if issues:
+            uncertain_vouchers.append({
+                "master_id": mid,
+                "date": dt,
+                "voucher_type": vt,
+                "voucher_number": vno,
+                "party_name": party,
+                "party_gstin": pgstin,
+                "state": st,
+                "place_of_supply": pos,
+                "gst_reg_type": reg,
+                "tally_status": (
+                    "Uncertain" if is_unc == "yes" else ("Excluded" if is_exc == "yes" else ("Included" if is_inc == "yes" else "Unknown"))
+                ),
+                "tax": {k: round(val, 2) for k, val in v_tax.items()},
+                "issues": issues,
+                "suggested_fix": suggested_fix,
+            })
+
+    variance = {
+        h: round(gstr3b_output_all[h] - gstr1_included[h], 2)
+        for h in ("IGST", "CGST", "SGST")
+    }
+    variance["total"] = round(sum(variance.values()), 2)
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "home_state": resolved_home,
+        "from_date": fd,
+        "to_date": td,
+        "gstr1_included_output": {k: round(v, 2) if isinstance(v, float) else v for k, v in gstr1_included.items()},
+        "gstr1_uncertain_or_excluded_output": {k: round(v, 2) if isinstance(v, float) else v for k, v in gstr1_uncertain.items()},
+        "gstr3b_total_output": {k: round(v, 2) for k, v in gstr3b_output_all.items()},
+        "gstr3b_total_input_itc": {k: round(v, 2) for k, v in gstr3b_input_itc.items()},
+        "gstr1_vs_3b_output_variance": variance,
+        "mismatch_detected": abs(variance["total"]) >= 0.01 or len(uncertain_vouchers) > 0,
+        "flagged_voucher_count": len(uncertain_vouchers),
+        "flagged_vouchers": uncertain_vouchers,
+    }
+
+
+def tool_fix_voucher_for_gst_return(
+    master_id: str,
+    date: str,
+    party_gstin: str = "",
+    state: str = "",
+    place_of_supply: str = "",
+    gst_reg_type: str = "",
+    country: str = "India",
+    gst_nature_of_transaction: str = "",
+    vch_status_tax_adjustment: str = "Default",
+    is_gst_overridden: bool = None,
+    fix_round_off_sign: bool = True,
+    sync_party_ledger: bool = False,
+    party_ledger_group: str = "Sundry Debtors",
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Safely alter an Uncertain/Excluded voucher by Master ID + Date to move it
+    into 'Included in Return' (GSTR-1 / GSTR-3B) while preserving all inventory
+    lines & descriptions verbatim, enforcing the IRN/E-Way-Bill safety lock,
+    and verifying VchGSTStatusIsIncluded via live read-back.
+    """
+    dt = norm_date(date)
+    live_v = _fetch_voucher_by_master_id(master_id, dt, company=company)
+    vt = (live_v.findtext("VOUCHERTYPENAME") or "").strip()
+    vno = (live_v.findtext("VOUCHERNUMBER") or "").strip()
+    party = (live_v.findtext("PARTYLEDGERNAME") or "").strip()
+
+    # Safety Guard: Never alter a voucher with IRN or E-Way Bill
+    irn = (live_v.findtext(".//IRN") or "").strip()
+    ewb = (live_v.findtext(".//EWAYBILLNO") or live_v.findtext(".//BILLNO") or "").strip()
+    if irn or (ewb and len(ewb) >= 12 and ewb.isdigit()):
+        raise RuntimeError(
+            f"SAFETY BLOCK: Voucher #{vno} (MID {master_id}) has IRN='{irn}' / EWB='{ewb}'. "
+            "Never alter an invoice with an IRN or E-Way Bill."
+        )
+
+    before_status = {
+        "included": (live_v.findtext("VCHGSTSTATUSISINCLUDED") or "").strip(),
+        "uncertain": (live_v.findtext("VCHGSTSTATUSISUNCERTAIN") or "").strip(),
+        "excluded": (live_v.findtext("VCHGSTSTATUSISEXCLUDED") or "").strip(),
+    }
+
+    gstin_clean = (party_gstin or "").strip().upper()
+    resolved_state = (state or "").strip()
+    if gstin_clean:
+        gv = validate_gstin(gstin_clean)
+        if not gv["valid"]:
+            raise ValueError(f"GSTIN checksum failed for '{gstin_clean}': {gv}")
+        if not resolved_state and gv["state_name"] != "Unknown":
+            resolved_state = gv["state_name"]
+
+    resolved_pos = (place_of_supply or resolved_state or (live_v.findtext("PLACEOFSUPPLY") or "").strip()).strip()
+    resolved_reg = (gst_reg_type or ("Regular" if gstin_clean else (live_v.findtext("GSTREGISTRATIONTYPE") or "").strip())).strip()
+
+    def _set_or_add(parent_el: ET.Element, tag: str, val: str) -> None:
+        if not val:
+            return
+        child = parent_el.find(tag)
+        if child is None:
+            child = ET.SubElement(parent_el, tag)
+        child.text = val
+
+    # Mutate a copy of the live VOUCHER XML element so ALL inventory/descriptions/bills stay intact
+    v_copy = ET.fromstring(ET.tostring(live_v, encoding="unicode"))
+    v_copy.attrib["VCHTYPE"] = vt
+    v_copy.attrib["ACTION"] = "Alter"
+    v_copy.attrib["DATE"] = dt
+    v_copy.attrib["TAGNAME"] = "Master ID"
+    v_copy.attrib["TAGVALUE"] = str(master_id).strip()
+
+    _set_or_add(v_copy, "COUNTRYOFRESIDENCE", (country or "India").strip())
+    _set_or_add(v_copy, "CONSIGNEECOUNTRYNAME", (country or "India").strip())
+    if resolved_state:
+        _set_or_add(v_copy, "STATENAME", resolved_state)
+    if resolved_pos:
+        _set_or_add(v_copy, "PLACEOFSUPPLY", resolved_pos)
+        _set_or_add(v_copy, "CONSIGNEESTATENAME", resolved_pos)
+    if gstin_clean:
+        _set_or_add(v_copy, "PARTYGSTIN", gstin_clean)
+        _set_or_add(v_copy, "CONSIGNEEGSTIN", gstin_clean)
+    if resolved_reg:
+        _set_or_add(v_copy, "GSTREGISTRATIONTYPE", resolved_reg)
+    if gst_nature_of_transaction.strip():
+        _set_or_add(v_copy, "GSTNATUREOFTRANSACTION", gst_nature_of_transaction.strip())
+    if vch_status_tax_adjustment.strip():
+        _set_or_add(v_copy, "VCHSTATUSTAXADJUSTMENT", vch_status_tax_adjustment.strip())
+    if is_gst_overridden is not None:
+        _set_or_add(v_copy, "ISGSTOVERRIDDEN", _bool_yes_no(is_gst_overridden))
+
+    # Enforce Sales Invoice View ROUND OFF rule (ISDEEMEDPOSITIVE=No even for negative amounts)
+    if fix_round_off_sign and "sales" in vt.lower():
+        for le in v_copy.findall("LEDGERENTRIES.LIST") + v_copy.findall("ALLLEDGERENTRIES.LIST"):
+            if "round" in (le.findtext("LEDGERNAME") or "").strip().lower():
+                _set_or_add(le, "ISDEEMEDPOSITIVE", "No")
+
+    v_xml_str = ET.tostring(v_copy, encoding="unicode")
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('Vouchers', company)}"
+        f'<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">{v_xml_str}</TALLYMESSAGE></REQUESTDATA>'
+        "</IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "master_id": str(master_id),
+            "voucher_number": vno,
+            "voucher_type": vt,
+            "before_status": before_status,
+            "applied_fields": {
+                "party_gstin": gstin_clean,
+                "state": resolved_state,
+                "place_of_supply": resolved_pos,
+                "gst_reg_type": resolved_reg,
+                "gst_nature_of_transaction": gst_nature_of_transaction.strip(),
+            },
+            "xml": env,
+        }
+
+    ledger_sync_res = None
+    if sync_party_ledger and party:
+        ledger_sync_res = tool_create_or_update_ledger(
+            name=party,
+            group=party_ledger_group,
+            action="Alter",
+            gstin=gstin_clean,
+            state=resolved_state or resolved_pos,
+            gst_reg_type=resolved_reg,
+            company=company,
+        )
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    after_status = {}
+    try:
+        chk = _fetch_voucher_by_master_id(master_id, dt, company=company)
+        after_status = {
+            "included": (chk.findtext("VCHGSTSTATUSISINCLUDED") or "").strip(),
+            "uncertain": (chk.findtext("VCHGSTSTATUSISUNCERTAIN") or "").strip(),
+            "excluded": (chk.findtext("VCHGSTSTATUSISEXCLUDED") or "").strip(),
+        }
+    except Exception:
+        pass
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "master_id": str(master_id),
+        "voucher_number": vno,
+        "voucher_type": vt,
+        "party_name": party,
+        "before_status": before_status,
+        "after_status": after_status,
+        "included_in_return_now": after_status.get("included", "").lower() == "yes",
+        "ledger_sync": ledger_sync_res,
+        "result": res,
+    }
+
+
+def tool_compute_gst_setoff(
+    output_igst: float = None,
+    output_cgst: float = None,
+    output_sgst: float = None,
+    input_igst: float = None,
+    input_cgst: float = None,
+    input_sgst: float = None,
+    from_date: str = "",
+    to_date: str = "",
+    journal_date: str = "",
+    output_igst_ledger: str = "Output IGST",
+    output_cgst_ledger: str = "Output CGST",
+    output_sgst_ledger: str = "Output SGST",
+    input_igst_ledger: str = "Input IGST",
+    input_cgst_ledger: str = "Input CGST",
+    input_sgst_ledger: str = "Input SGST",
+    post_journal: bool = False,
+    dry_run: bool = False,
+    company: str = "",
+) -> dict:
+    """
+    Compute legal Indian GST Section 49 / Rule 88A ITC Set-Off:
+      1) Exhaust Input IGST first: Output IGST -> Output CGST -> Output SGST
+      2) Input CGST -> Output CGST -> remaining Output IGST (NEVER Output SGST)
+      3) Input SGST -> Output SGST -> remaining Output IGST (NEVER Output CGST)
+    Generates the exact balanced month-end GST Set-Off Journal entries and
+    optionally posts them to TallyPrime when post_journal=True.
+    """
+    if all(v is None for v in (output_igst, output_cgst, output_sgst, input_igst, input_cgst, input_sgst)):
+        if not from_date or not to_date:
+            raise ValueError("Pass either explicit tax amounts OR both from_date and to_date to fetch live Tally GST balances.")
+        audit = tool_audit_gstr1_vs_3b(from_date=from_date, to_date=to_date, company=company)
+        out_i = max(0.0, float(audit["gstr3b_total_output"]["IGST"]))
+        out_c = max(0.0, float(audit["gstr3b_total_output"]["CGST"]))
+        out_s = max(0.0, float(audit["gstr3b_total_output"]["SGST"]))
+        in_i = max(0.0, float(audit["gstr3b_total_input_itc"]["IGST"]))
+        in_c = max(0.0, float(audit["gstr3b_total_input_itc"]["CGST"]))
+        in_s = max(0.0, float(audit["gstr3b_total_input_itc"]["SGST"]))
+    else:
+        out_i = max(0.0, round(float(output_igst or 0.0), 2))
+        out_c = max(0.0, round(float(output_cgst or 0.0), 2))
+        out_s = max(0.0, round(float(output_sgst or 0.0), 2))
+        in_i = max(0.0, round(float(input_igst or 0.0), 2))
+        in_c = max(0.0, round(float(input_cgst or 0.0), 2))
+        in_s = max(0.0, round(float(input_sgst or 0.0), 2))
+
+    rem_out = {"IGST": out_i, "CGST": out_c, "SGST": out_s}
+    rem_in = {"IGST": in_i, "CGST": in_c, "SGST": in_s}
+    util = {}
+
+    def _apply(in_head: str, out_head: str) -> None:
+        used = round(min(rem_in[in_head], rem_out[out_head]), 2)
+        if used > 0:
+            rem_in[in_head] = round(rem_in[in_head] - used, 2)
+            rem_out[out_head] = round(rem_out[out_head] - used, 2)
+            util[f"{in_head}_to_{out_head}"] = used
+
+    # Rule 88A strict order
+    _apply("IGST", "IGST")
+    _apply("IGST", "CGST")
+    _apply("IGST", "SGST")
+    _apply("CGST", "CGST")
+    _apply("CGST", "IGST")
+    _apply("SGST", "SGST")
+    _apply("SGST", "IGST")
+
+    # Build balanced Journal entries (Dr Output Tax settled, Cr Input ITC utilized)
+    dr_map = {
+        output_igst_ledger: round(out_i - rem_out["IGST"], 2),
+        output_cgst_ledger: round(out_c - rem_out["CGST"], 2),
+        output_sgst_ledger: round(out_s - rem_out["SGST"], 2),
+    }
+    cr_map = {
+        input_igst_ledger: round(in_i - rem_in["IGST"], 2),
+        input_cgst_ledger: round(in_c - rem_in["CGST"], 2),
+        input_sgst_ledger: round(in_s - rem_in["SGST"], 2),
+    }
+    journal_entries = []
+    for led, amt in dr_map.items():
+        if amt >= 0.01:
+            journal_entries.append({"ledger": led, "amount": amt, "drcr": "Dr"})
+    for led, amt in cr_map.items():
+        if amt >= 0.01:
+            journal_entries.append({"ledger": led, "amount": amt, "drcr": "Cr"})
+
+    journal_res = None
+    if post_journal and journal_entries:
+        jdate = journal_date or to_date or datetime.date.today().strftime("%Y%m%d")
+        journal_res = tool_post_journal_voucher(
+            date=jdate,
+            entries=journal_entries,
+            narration=f"GST Rule 88A ITC Set-off ({from_date or jdate} to {to_date or jdate})",
+            gst_adjustment_type="ITC Set-off",
+            dry_run=dry_run,
+            company=company,
+        )
+
+    return {
+        "company": company or SELECTED_COMPANY or "(active)",
+        "input_opening": {"IGST": in_i, "CGST": in_c, "SGST": in_s},
+        "output_liability": {"IGST": out_i, "CGST": out_c, "SGST": out_s},
+        "rule_88a_utilization": util,
+        "total_itc_utilized": round(sum(util.values()), 2),
+        "net_cash_payable_pmt06": rem_out,
+        "total_cash_payable": round(sum(rem_out.values()), 2),
+        "closing_itc_carryforward": rem_in,
+        "total_closing_itc": round(sum(rem_in.values()), 2),
+        "journal_entries": journal_entries,
+        "journal_result": journal_res,
+    }
+
+
 # ---------------------------------------------------------------------------
 # MCP Tool Registry (JSON-RPC 2.0 over Stdio)
 # ---------------------------------------------------------------------------
@@ -2693,6 +3721,182 @@ TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "tally_post_journal_voucher",
+        "description": "Post a balanced multi-line Journal Voucher (standard accounting or GST Statutory Adjustment like ITC Reversal, ITC Set-off, Increase/Decrease Tax Liability). Enforces Dr == Cr balance and supports dry_run=True.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "ledger": {"type": "string"},
+                            "amount": {"type": "number"},
+                            "drcr": {"type": "string", "enum": ["Dr", "Cr"]},
+                            "bill_ref": {"type": "string"},
+                            "cost_centre": {"type": "string"},
+                        },
+                        "required": ["ledger", "amount", "drcr"],
+                    },
+                },
+                "narration": {"type": "string"},
+                "voucher_number": {"type": "string"},
+                "gst_adjustment_type": {
+                    "type": "string",
+                    "enum": ["", "None", "ITC Set-off", "Reversal of Input Tax Credit", "Increase of Tax Liability", "Decrease of Tax Liability", "Increase of Input Tax Credit", "Increase of Tax Liability & Input Tax Credit", "Refund"],
+                },
+                "gst_nature_of_return": {"type": "string", "description": "Optional e.g. GSTR-3B"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["date", "entries"],
+        },
+    },
+    {
+        "name": "tally_post_contra_voucher",
+        "description": "Post a Contra voucher (Cash <-> Bank or Bank <-> Bank transfer) with built-in duplicate guard and dry_run=True.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string"},
+                "from_ledger": {"type": "string", "description": "Source Cash/Bank ledger (Credited)"},
+                "to_ledger": {"type": "string", "description": "Destination Cash/Bank ledger (Debited)"},
+                "amount": {"type": "number"},
+                "narration": {"type": "string"},
+                "check_duplicate": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["date", "from_ledger", "to_ledger", "amount"],
+        },
+    },
+    {
+        "name": "tally_post_credit_debit_note",
+        "description": "Post a GST Credit Note (Sales Return) or Debit Note (Purchase Return) with Original Invoice No/Date, GST Reason, and validated Party GSTIN / Place of Supply.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "voucher_type": {"type": "string", "enum": ["Credit Note", "Debit Note"]},
+                "date": {"type": "string"},
+                "party_name": {"type": "string"},
+                "note_number": {"type": "string"},
+                "taxable_amount": {"type": "number"},
+                "account_ledger": {"type": "string"},
+                "cgst_amount": {"type": "number", "default": 0},
+                "sgst_amount": {"type": "number", "default": 0},
+                "igst_amount": {"type": "number", "default": 0},
+                "round_off": {"type": "number", "default": 0},
+                "cgst_ledger": {"type": "string"},
+                "sgst_ledger": {"type": "string"},
+                "igst_ledger": {"type": "string"},
+                "round_off_ledger": {"type": "string", "default": "Round Off"},
+                "original_invoice_no": {"type": "string"},
+                "original_invoice_date": {"type": "string"},
+                "reason": {"type": "string", "default": "01-Sales Return"},
+                "party_gstin": {"type": "string"},
+                "state": {"type": "string", "default": "Rajasthan"},
+                "place_of_supply": {"type": "string"},
+                "gst_reg_type": {"type": "string"},
+                "narration": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["voucher_type", "date", "party_name", "note_number", "taxable_amount"],
+        },
+    },
+    {
+        "name": "tally_create_or_update_stock_item",
+        "description": "Create or alter a TallyPrime 3.x-7.x StockItem with valid BASEUNITS (auto-creates Unit if missing), HSNDETAILS.LIST, and GSTDETAILS.LIST (CGST/SGST/IGST rates).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "base_unit": {"type": "string", "default": "NOS"},
+                "group": {"type": "string"},
+                "action": {"type": "string", "enum": ["Create", "Alter"], "default": "Create"},
+                "hsn_code": {"type": "string"},
+                "hsn_description": {"type": "string"},
+                "gst_rate": {"type": "number", "description": "Total IGST rate e.g. 18 or 5 (auto-splits CGST/SGST)"},
+                "taxability": {"type": "string", "enum": ["Taxable", "Exempt", "Nil Rated", "Non-GST"], "default": "Taxable"},
+                "gst_applicable": {"type": "string", "default": "Applicable"},
+                "applicable_from": {"type": "string"},
+                "create_unit_if_missing": {"type": "boolean", "default": True},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["name", "base_unit"],
+        },
+    },
+    {
+        "name": "tally_audit_gstr1_vs_3b",
+        "description": "Audit GSTR-1 vs GSTR-3B output/ITC variance and scan all Uncertain/Excluded vouchers in TallyPrime with exact root causes (invalid GSTIN, missing Place of Supply/State, intra vs inter-state tax mismatch) and ready-to-run fix parameters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "to_date": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD"},
+                "home_state": {"type": "string", "description": "Optional company home state (auto-fetched from Tally if omitted)"},
+                "company": {"type": "string"},
+            },
+            "required": ["from_date", "to_date"],
+        },
+    },
+    {
+        "name": "tally_fix_voucher_for_gst_return",
+        "description": "Safely alter an Uncertain/Excluded voucher by Master ID + Date to move it into 'Included in Return' (GSTR-1 / GSTR-3B), preserving all inventory/descriptions, enforcing IRN/EWB lock, and verifying VchGSTStatusIsIncluded via live read-back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "master_id": {"type": "string"},
+                "date": {"type": "string"},
+                "party_gstin": {"type": "string"},
+                "state": {"type": "string"},
+                "place_of_supply": {"type": "string"},
+                "gst_reg_type": {"type": "string"},
+                "country": {"type": "string", "default": "India"},
+                "gst_nature_of_transaction": {"type": "string"},
+                "vch_status_tax_adjustment": {"type": "string", "default": "Default"},
+                "is_gst_overridden": {"type": "boolean"},
+                "fix_round_off_sign": {"type": "boolean", "default": True},
+                "sync_party_ledger": {"type": "boolean", "default": False},
+                "party_ledger_group": {"type": "string", "default": "Sundry Debtors"},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": ["master_id", "date"],
+        },
+    },
+    {
+        "name": "tally_compute_gst_setoff",
+        "description": "Compute Indian GST Section 49 / Rule 88A ITC set-off (IGST first, then CGST/SGST without cross-utilization), calculate Net Cash Payable (PMT-06) & Closing ITC, and optionally auto-post the month-end Set-Off Journal to TallyPrime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_igst": {"type": "number"},
+                "output_cgst": {"type": "number"},
+                "output_sgst": {"type": "number"},
+                "input_igst": {"type": "number"},
+                "input_cgst": {"type": "number"},
+                "input_sgst": {"type": "number"},
+                "from_date": {"type": "string"},
+                "to_date": {"type": "string"},
+                "journal_date": {"type": "string"},
+                "output_igst_ledger": {"type": "string", "default": "Output IGST"},
+                "output_cgst_ledger": {"type": "string", "default": "Output CGST"},
+                "output_sgst_ledger": {"type": "string", "default": "Output SGST"},
+                "input_igst_ledger": {"type": "string", "default": "Input IGST"},
+                "input_cgst_ledger": {"type": "string", "default": "Input CGST"},
+                "input_sgst_ledger": {"type": "string", "default": "Input SGST"},
+                "post_journal": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": False},
+                "company": {"type": "string"},
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "tally_extract_bill_local",
         "description": "Extract text, GSTINs, invoice number, HSN, dates, E-Way Bill, and amounts from a bill photo or PDF 100% locally on CPU (RapidOCR/pdfplumber, zero cloud tokens). If handwritten/low-confidence, also generates a compressed grayscale fallback image to cut Vision tokens by 60-75%.",
         "inputSchema": {
@@ -2734,6 +3938,13 @@ TOOL_HANDLERS = {
     "tally_post_payment_receipt": lambda args: tool_post_payment_receipt(**args),
     "tally_alter_or_cancel_voucher": lambda args: tool_alter_or_cancel_voucher(**args),
     "tally_import_csv_purchases": lambda args: tool_import_csv_purchases(**args),
+    "tally_post_journal_voucher": lambda args: tool_post_journal_voucher(**args),
+    "tally_post_contra_voucher": lambda args: tool_post_contra_voucher(**args),
+    "tally_post_credit_debit_note": lambda args: tool_post_credit_debit_note(**args),
+    "tally_create_or_update_stock_item": lambda args: tool_create_or_update_stock_item(**args),
+    "tally_audit_gstr1_vs_3b": lambda args: tool_audit_gstr1_vs_3b(**args),
+    "tally_fix_voucher_for_gst_return": lambda args: tool_fix_voucher_for_gst_return(**args),
+    "tally_compute_gst_setoff": lambda args: tool_compute_gst_setoff(**args),
     "tally_extract_bill_local": lambda args: tool_extract_bill_local(**args),
 }
 
@@ -2877,6 +4088,14 @@ def run_cli(argv: list) -> None:
         fd = argv[1] if len(argv) >= 2 else "20260401"
         td = argv[2] if len(argv) >= 3 else "20261130"
         print(json.dumps(tool_get_gst_summary(from_date=fd, to_date=td), indent=2))
+    elif cmd == "gstr1-3b-audit":
+        fd = argv[1] if len(argv) >= 2 else "20260401"
+        td = argv[2] if len(argv) >= 3 else "20261130"
+        print(json.dumps(tool_audit_gstr1_vs_3b(from_date=fd, to_date=td), indent=2))
+    elif cmd == "gst-setoff":
+        fd = argv[1] if len(argv) >= 2 else "20260401"
+        td = argv[2] if len(argv) >= 3 else "20261130"
+        print(json.dumps(tool_compute_gst_setoff(from_date=fd, to_date=td), indent=2))
     else:
         print("Usage: python tally_mcp_server.py --cli [status|companies|company-info [name]|create-company <name> [--state S] [--fy YYYY-MM-DD] [--gstin G] [--mode ui|clone] [--template CODE] [--dry-run] [--default]|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|stock [search]|gst [from] [to]|validate-gstin <GSTIN>]")
 
