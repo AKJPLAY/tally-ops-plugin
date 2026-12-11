@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.0.0
+Local TallyPrime MCP Server & CLI Bridge (Zero External Dependencies) — v2.1.1
 Talks directly to TallyPrime XML HTTP Server (default http://127.0.0.1:9000).
 All Tally operations, GSTIN validation, duplicate checks, 70:30 solar sales
 invoices, safe Master-ID alter/cancel, bank reconciliation, GST audits, and
@@ -9,19 +9,22 @@ CSV/JSON imports run 100% locally with zero cloud/Google API calls.
 
 from collections import defaultdict
 import csv
+import datetime
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.1"
 
 
 def _load_local_env() -> None:
@@ -241,15 +244,107 @@ def _update_tally_ini_load(company_number: str) -> dict:
     return {"ini_updated": True, "load_code": code, "backup_path": bak_path}
 
 
+def _read_tally_tagged_u16(buf: bytes, tag_bytes: bytes) -> list:
+    """Read length-prefixed UTF-16LE strings (tag + 0x000f + uint16 byte_len) from Company.900/.1800."""
+    vals = []
+    idx = 0
+    marker = tag_bytes + b"\x00\x0f"
+    while True:
+        pos = buf.find(marker, idx)
+        if pos == -1 or pos + 6 > len(buf):
+            break
+        blen = struct.unpack_from("<H", buf, pos + 4)[0]
+        if 2 <= blen <= 512 and pos + 6 + blen <= len(buf):
+            raw = buf[pos + 6 : pos + 6 + blen]
+            s = re.split(r"[\x00-\x1f\u0800-\uffff]", raw.decode("utf-16le", errors="ignore"), maxsplit=1)[0].strip()
+            if s:
+                vals.append(s)
+        idx = pos + 4
+    return vals
+
+
+def _inspect_company_folder(folder_path: str) -> dict:
+    """
+    Read offline metadata from a Tally company data folder (Company.900 or Company.1800)
+    without requiring TallyPrime to be running.
+    """
+    info = {
+        "company_number": os.path.basename(folder_path.rstrip("/\\")),
+        "path": folder_path,
+        "valid_tally_folder": False,
+        "data_format": "",
+        "name": "",
+        "mailing_name": "",
+        "address_lines": [],
+        "guid": "",
+        "tally_version": "",
+        "tran_size_kb": 0.0,
+        "total_size_kb": 0.0,
+        "is_likely_blank_template": False,
+    }
+    if not os.path.isdir(folder_path):
+        return info
+
+    files_lower = {}
+    total_bytes = 0
+    for entry in os.listdir(folder_path):
+        full = os.path.join(folder_path, entry)
+        if os.path.isfile(full):
+            sz = os.path.getsize(full)
+            total_bytes += sz
+            files_lower[entry.lower()] = (full, sz)
+    info["total_size_kb"] = round(total_bytes / 1024.0, 2)
+
+    cmp_file = None
+    for ext in (".1800", ".900"):
+        key = f"company{ext}"
+        if key in files_lower:
+            cmp_file = files_lower[key][0]
+            info["data_format"] = ext
+            info["valid_tally_folder"] = True
+            tran_key = f"tranmgr{ext}"
+            if tran_key in files_lower:
+                info["tran_size_kb"] = round(files_lower[tran_key][1] / 1024.0, 2)
+            break
+
+    if cmp_file:
+        try:
+            with open(cmp_file, "rb") as _cf:
+                buf = _cf.read()
+            names = _read_tally_tagged_u16(buf, b"\x1b\x00")
+            mailings = _read_tally_tagged_u16(buf, b"\x1c\x00")
+            addrs = _read_tally_tagged_u16(buf, b"\x1d\x00")
+            guids = _read_tally_tagged_u16(buf, b"\x1e\x00")
+            vers = _read_tally_tagged_u16(buf, b"\xea\x03")
+            if names:
+                info["name"] = names[0]
+            if mailings:
+                info["mailing_name"] = mailings[0]
+            if addrs:
+                info["address_lines"] = addrs
+            if guids:
+                info["guid"] = guids[0]
+            if vers:
+                info["tally_version"] = vers[0]
+        except Exception:
+            pass
+        # A freshly created empty company has a tiny TranMgr file (<= 8 KB)
+        info["is_likely_blank_template"] = info["tran_size_kb"] <= 8.0
+
+    return info
+
+
 def tool_list_data_companies() -> dict:
     ini = _read_tally_ini()
     disk_folders = []
+    disk_companies = []
     data_dir = ini["data_dir"]
     if os.path.isdir(data_dir):
         for entry in sorted(os.listdir(data_dir)):
             full = os.path.join(data_dir, entry)
             if os.path.isdir(full) and entry.isdigit():
                 disk_folders.append(entry)
+                disk_companies.append(_inspect_company_folder(full))
     live = {"connected": False, "active_company": "", "loaded_companies": []}
     try:
         live = tool_check_connection()
@@ -260,6 +355,7 @@ def tool_list_data_companies() -> dict:
         "default_startup_load": ini["load_code"],
         "selected_mcp_company": SELECTED_COMPANY or live.get("active_company", ""),
         "disk_company_numbers": disk_folders,
+        "disk_companies": disk_companies,
         "tally_connected": live.get("connected", False),
         "tally_active_company": live.get("active_company", ""),
         "loaded_companies": live.get("loaded_companies", []),
@@ -415,6 +511,746 @@ def tool_check_connection() -> dict:
         "selected_mcp_company": SELECTED_COMPANY,
         "active_company": active,
         "loaded_companies": companies,
+    }
+
+
+
+def _default_indian_fy_start() -> str:
+    """Return current Indian Financial Year start date as YYYYMMDD (April 1)."""
+    today = datetime.date.today()
+    fy_year = today.year if today.month >= 4 else today.year - 1
+    return f"{fy_year:04d}0401"
+
+
+def _fmt_tally_ui_date(yyyymmdd: str) -> str:
+    """Format YYYYMMDD -> DD-MM-YYYY for TallyPrime UI entry."""
+    d = norm_date(yyyymmdd)
+    return f"{d[6:8]}-{d[4:6]}-{d[0:4]}"
+
+
+def _escape_sendkeys(text: str) -> str:
+    """Escape special SendKeys metacharacters (+ ^ % ~ ( ) { } [ ]) for Windows Forms SendKeys."""
+    out = []
+    for ch in (text or ""):
+        if ch in "+^%~(){}[]":
+            out.append("{" + ch + "}")
+        elif ch in ("\r", "\n"):
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _ps_single_quote(text: str) -> str:
+    """Safely wrap text in a PowerShell single-quoted literal."""
+    return "'" + (text or "").replace("'", "''") + "'"
+
+
+def _next_company_folder_number(data_dir: str, preferred_width: int = 0) -> str:
+    """
+    Compute the next unused Tally company folder number, preserving existing
+    5-digit (e.g. 10001 -> 10002) or 6-digit (e.g. 100064 -> 100065) conventions.
+    """
+    existing = []
+    widths = []
+    if os.path.isdir(data_dir):
+        for entry in os.listdir(data_dir):
+            full = os.path.join(data_dir, entry)
+            if os.path.isdir(full) and entry.isdigit():
+                existing.append(int(entry))
+                widths.append(len(entry))
+    if existing:
+        width = preferred_width or max(widths)
+        next_num = max(existing) + 1
+        return str(next_num).zfill(width)
+    if preferred_width == 5:
+        return "10001"
+    return "100001"
+
+
+def _build_company_create_ps_script(
+    name: str,
+    mailing_name: str,
+    address_lines: list,
+    state: str,
+    country: str,
+    pincode: str,
+    telephone: str,
+    mobile: str,
+    fax: str,
+    email: str,
+    website: str,
+    fy_ui_date: str,
+    books_ui_date: str,
+    key_delay_ms: int = 180,
+    save_delay_ms: int = 3200,
+) -> tuple[str, list]:
+    """
+    Build a zero-dependency Windows PowerShell script that activates the running
+    TallyPrime window and fills the native Alt+K -> C (Create Company) form.
+    Returns (ps_script_text, human_readable_steps).
+    """
+    steps = []
+    ps_cmds = [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type @'",
+        "using System;",
+        "using System.Runtime.InteropServices;",
+        "public class TallyWin32 {",
+        "  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);",
+        "  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);",
+        "}",
+        "'@",
+        "$proc = Get-Process -Name 'tally' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
+        "if (-not $proc) { throw 'TallyPrime window not found. Launch TallyPrime on the desktop first.' }",
+        "[TallyWin32]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null",
+        "[TallyWin32]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null",
+        f"Start-Sleep -Milliseconds {max(350, int(key_delay_ms) * 2)}",
+    ]
+
+    def send(keys: str, label: str, delay: int = None) -> None:
+        d = int(key_delay_ms if delay is None else delay)
+        ps_cmds.append(f"[System.Windows.Forms.SendKeys]::SendWait({_ps_single_quote(keys)})")
+        ps_cmds.append(f"Start-Sleep -Milliseconds {d}")
+        steps.append(label)
+
+    # Open Company menu (Alt+K) -> Create (C)
+    send("%k", "Open Company menu (Alt+K)", delay=max(450, key_delay_ms * 2))
+    send("c", "Select Create Company (C)", delay=max(650, key_delay_ms * 3))
+
+    # 1. Company Name
+    send(_escape_sendkeys(name) + "{ENTER}", f"Company Name: {name}")
+
+    # 2. Mailing Name (auto-filled by Tally; override only if different)
+    if mailing_name and mailing_name.strip() != name.strip():
+        send("^a" + _escape_sendkeys(mailing_name.strip()) + "{ENTER}", f"Mailing Name: {mailing_name.strip()}")
+    else:
+        send("{ENTER}", f"Mailing Name: {name} (default)")
+
+    # 3. Address (multi-line; blank Enter finishes address block)
+    clean_addr = [str(a).strip() for a in (address_lines or []) if str(a).strip()]
+    if clean_addr:
+        for idx, line in enumerate(clean_addr, 1):
+            send(_escape_sendkeys(line) + "{ENTER}", f"Address line {idx}: {line}")
+        send("{ENTER}", "Finish Address block")
+    else:
+        send("{ENTER}", "Skip Address")
+
+    # 4. State
+    if state:
+        send(_escape_sendkeys(state) + "{ENTER}", f"State: {state}", delay=max(250, key_delay_ms))
+    else:
+        send("{ENTER}", "State: (default)")
+
+    # 5. Country (TallyPrime auto-fills India for Indian states)
+    if country and country.strip().lower() != "india":
+        send(_escape_sendkeys(country.strip()) + "{ENTER}", f"Country: {country.strip()}")
+    else:
+        send("{ENTER}", "Country: India (default)")
+
+    # 6. Pincode, Telephone, Mobile, Fax, Email, Website
+    for fld_label, val in (
+        ("Pincode", pincode),
+        ("Telephone", telephone),
+        ("Mobile", mobile),
+        ("Fax", fax),
+        ("E-mail", email),
+        ("Website", website),
+    ):
+        v = (val or "").strip()
+        if v:
+            send(_escape_sendkeys(v) + "{ENTER}", f"{fld_label}: {v}")
+        else:
+            send("{ENTER}", f"{fld_label}: (blank)")
+
+    # 7. Financial Year begins from & Books beginning from
+    send(_escape_sendkeys(fy_ui_date) + "{ENTER}", f"Financial Year begins from: {fy_ui_date}")
+    send(_escape_sendkeys(books_ui_date) + "{ENTER}", f"Books beginning from: {books_ui_date}")
+
+    # 8. Save Company Creation screen (Ctrl+A) and accept post-creation F11 Features screen (Ctrl+A)
+    send("^a", "Accept & Create Company (Ctrl+A)", delay=max(1500, int(save_delay_ms)))
+    send("^a", "Accept post-creation F11 Features screen (Ctrl+A)", delay=max(800, key_delay_ms * 4))
+
+    return "\n".join(ps_cmds), steps
+
+
+def tool_get_company_details(company: str = "") -> dict:
+    """Fetch full live profile and F11 feature flags for a loaded TallyPrime company."""
+    xml = f"""<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>CmpDetails</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>{_sv_company_tag(company)}</STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME="CmpDetails">
+        <TYPE>Company</TYPE>
+        <COMPUTE>CurrCmp : ##SVCurrentCompany</COMPUTE>
+        <FETCH>Name, MailingName, CompanyNumber, StartingFrom, BooksFrom, StateName, CountryName, PinCode, PhoneNumber, MobileNumbers, Email, Website, IsAccountingOn, IsInventoryOn, IsIntegrated, IsBillWiseOn, IsCostCentresOn, IsMultiGodownOn, IsInvoicingOn, UseZeroEntries, IsMultiCurrencyOn, IsGSTOn, Address</FETCH>
+      </COLLECTION>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>"""
+    resp = tally_post(xml, timeout=15)
+    root = parse_xml_safe(resp)
+    target = (company or "").strip() or SELECTED_COMPANY
+    matched = None
+    all_loaded = []
+    for cmp_el in root.findall(".//COLLECTION/COMPANY"):
+        cname = (cmp_el.attrib.get("NAME") or (cmp_el.findtext("NAME") or "")).strip()
+        if not cname:
+            continue
+        curr = (cmp_el.findtext("CURRCMP") or "").strip()
+        addrs = [
+            (a.text or "").strip()
+            for a in cmp_el.findall(".//ADDRESS.LIST/ADDRESS")
+            if (a.text or "").strip()
+        ]
+        rec = {
+            "name": cname,
+            "mailing_name": (cmp_el.findtext("MAILINGNAME") or "").strip(),
+            "company_number": (cmp_el.findtext("COMPANYNUMBER") or "").strip(),
+            "starting_from": (cmp_el.findtext("STARTINGFROM") or "").strip(),
+            "books_from": (cmp_el.findtext("BOOKSFROM") or "").strip(),
+            "address_lines": addrs,
+            "state": (cmp_el.findtext("STATENAME") or "").strip(),
+            "country": (cmp_el.findtext("COUNTRYNAME") or "").strip(),
+            "pincode": (cmp_el.findtext("PINCODE") or "").strip(),
+            "telephone": (cmp_el.findtext("PHONENUMBER") or "").strip(),
+            "mobile": (cmp_el.findtext("MOBILENUMBERS") or "").strip(),
+            "email": (cmp_el.findtext("EMAIL") or "").strip(),
+            "website": (cmp_el.findtext("WEBSITE") or "").strip(),
+            "features": {
+                "maintain_accounts": (cmp_el.findtext("ISACCOUNTINGON") or "").strip(),
+                "enable_inventory": (cmp_el.findtext("ISINVENTORYON") or "").strip(),
+                "integrate_accounts_inventory": (cmp_el.findtext("ISINTEGRATED") or "").strip(),
+                "enable_bill_wise": (cmp_el.findtext("ISBILLWISEON") or "").strip(),
+                "enable_cost_centres": (cmp_el.findtext("ISCOSTCENTRESON") or "").strip(),
+                "enable_multi_godown": (cmp_el.findtext("ISMULTIGODOWNON") or "").strip(),
+                "enable_invoicing": (cmp_el.findtext("ISINVOICINGON") or "").strip(),
+                "enable_zero_valued": (cmp_el.findtext("USEZEROENTRIES") or "").strip(),
+                "enable_multi_currency": (cmp_el.findtext("ISMULTICURRENCYON") or "").strip(),
+                "enable_gst": (cmp_el.findtext("ISGSTON") or "").strip(),
+            },
+        }
+        all_loaded.append(rec)
+        if target and cname.lower() == target.lower():
+            matched = rec
+        elif not target and curr and cname.lower() == curr.lower():
+            matched = rec
+    if matched is None and all_loaded:
+        matched = all_loaded[0]
+    if matched is None:
+        raise RuntimeError("No loaded company found in TallyPrime.")
+    return matched
+
+
+def _bool_yes_no(val) -> str:
+    return "Yes" if bool(val) else "No"
+
+
+def tool_configure_company_features(
+    company: str = "",
+    mailing_name: str = "",
+    address_lines: list = None,
+    state: str = "",
+    country: str = "",
+    pincode: str = "",
+    telephone: str = "",
+    mobile: str = "",
+    email: str = "",
+    website: str = "",
+    maintain_accounts: bool = None,
+    enable_bill_wise: bool = None,
+    enable_cost_centres: bool = None,
+    enable_inventory: bool = None,
+    integrate_accounts_inventory: bool = None,
+    enable_multi_godown: bool = None,
+    enable_invoicing: bool = None,
+    enable_zero_valued: bool = None,
+    enable_multi_currency: bool = None,
+    enable_gst: bool = None,
+    gstin: str = "",
+    gst_reg_type: str = "Regular",
+    gst_applicable_from: str = "",
+    dry_run: bool = False,
+) -> dict:
+    """
+    Configure an existing loaded TallyPrime company's profile and F11 Features
+    (Accounts, Inventory, Bill-wise, Multi-Godown, GST, etc.) via XML HTTP Alter.
+    """
+    target_company = (company or "").strip() or SELECTED_COMPANY
+    if not target_company and not dry_run:
+        status = tool_check_connection()
+        target_company = (status.get("active_company") or "").strip()
+    if not target_company:
+        raise ValueError("Pass 'company' name or select an active company first.")
+
+    gstin_clean = (gstin or "").strip().upper()
+    gstin_info = None
+    if gstin_clean:
+        gstin_info = validate_gstin(gstin_clean)
+        if not gstin_info["valid"]:
+            raise ValueError(f"GSTIN checksum failed for '{gstin_clean}': {gstin_info}")
+        if not state and gstin_info["state_name"] != "Unknown":
+            state = gstin_info["state_name"]
+        if enable_gst is None:
+            enable_gst = True
+
+    esc_name = xml_escape(target_company)
+    parts = [
+        f'<COMPANY NAME="{esc_name}" ACTION="Alter">',
+        f"  <NAME>{esc_name}</NAME>",
+    ]
+    if mailing_name:
+        parts.append(f"  <MAILINGNAME>{xml_escape(mailing_name.strip())}</MAILINGNAME>")
+    if address_lines:
+        clean_addr = [str(a).strip() for a in address_lines if str(a).strip()]
+        if clean_addr:
+            parts.append('  <ADDRESS.LIST TYPE="String">')
+            for line in clean_addr:
+                parts.append(f"    <ADDRESS>{xml_escape(line)}</ADDRESS>")
+            parts.append("  </ADDRESS.LIST>")
+    if state:
+        parts.append(f"  <STATENAME>{xml_escape(state.strip())}</STATENAME>")
+    if country:
+        parts.append(f"  <COUNTRYNAME>{xml_escape(country.strip())}</COUNTRYNAME>")
+    if pincode:
+        parts.append(f"  <PINCODE>{xml_escape(str(pincode).strip())}</PINCODE>")
+    if telephone:
+        parts.append(f"  <PHONENUMBER>{xml_escape(str(telephone).strip())}</PHONENUMBER>")
+    if mobile:
+        parts.append(f"  <MOBILENUMBERS>{xml_escape(str(mobile).strip())}</MOBILENUMBERS>")
+    if email:
+        parts.append(f"  <EMAIL>{xml_escape(email.strip())}</EMAIL>")
+    if website:
+        parts.append(f"  <WEBSITE>{xml_escape(website.strip())}</WEBSITE>")
+
+    flag_map = (
+        ("ISACCOUNTINGON", maintain_accounts),
+        ("ISBILLWISEON", enable_bill_wise),
+        ("ISCOSTCENTRESON", enable_cost_centres),
+        ("ISINVENTORYON", enable_inventory),
+        ("ISINTEGRATED", integrate_accounts_inventory),
+        ("ISMULTIGODOWNON", enable_multi_godown),
+        ("ISINVOICINGON", enable_invoicing),
+        ("USEZEROENTRIES", enable_zero_valued),
+        ("ISMULTICURRENCYON", enable_multi_currency),
+        ("ISGSTON", enable_gst),
+    )
+    for tag, flag_val in flag_map:
+        if flag_val is not None:
+            parts.append(f"  <{tag}>{_bool_yes_no(flag_val)}</{tag}>")
+
+    if gstin_clean:
+        app_from = norm_date(gst_applicable_from) if gst_applicable_from else _default_indian_fy_start()
+        reg_t = (gst_reg_type or "Regular").strip()
+        parts.extend([
+            "  <GSTREGISTRATIONDETAILS.LIST>",
+            f"    <FROMDATE>{app_from}</FROMDATE>",
+            f"    <STATE>{xml_escape((state or '').strip())}</STATE>",
+            f"    <REGISTRATIONTYPE>{xml_escape(reg_t)}</REGISTRATIONTYPE>",
+            f"    <GSTIN>{xml_escape(gstin_clean)}</GSTIN>",
+            "  </GSTREGISTRATIONDETAILS.LIST>",
+        ])
+
+    parts.append("</COMPANY>")
+    env = (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        f"<BODY><IMPORTDATA>{_import_request_desc('All Masters', target_company)}"
+        f'<REQUESTDATA><TALLYMESSAGE xmlns:UDF="TallyUDF">'
+        f"{''.join(parts)}</TALLYMESSAGE></REQUESTDATA>"
+        "</IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "company": target_company,
+            "gstin_validation": gstin_info,
+            "xml": env,
+        }
+
+    res = parse_import_result(tally_post(env, timeout=20))
+    live_details = None
+    try:
+        live_details = tool_get_company_details(company=target_company)
+    except Exception:
+        pass
+    return {
+        "company": target_company,
+        "gstin_validation": gstin_info,
+        "result": res,
+        "live_details": live_details,
+    }
+
+
+def tool_create_company(
+    name: str,
+    mailing_name: str = "",
+    address_lines: list = None,
+    state: str = "Rajasthan",
+    country: str = "India",
+    pincode: str = "",
+    telephone: str = "",
+    mobile: str = "",
+    fax: str = "",
+    email: str = "",
+    website: str = "",
+    financial_year_from: str = "",
+    books_from: str = "",
+    enable_gst: bool = False,
+    gstin: str = "",
+    gst_reg_type: str = "Regular",
+    maintain_accounts: bool = True,
+    enable_bill_wise: bool = True,
+    enable_inventory: bool = True,
+    integrate_accounts_inventory: bool = True,
+    enable_cost_centres: bool = False,
+    enable_multi_godown: bool = False,
+    mode: str = "ui",
+    template_company_number: str = "",
+    zip_path: str = "",
+    allow_non_empty_template: bool = False,
+    select_after_create: bool = True,
+    set_as_default_startup: bool = False,
+    wait_seconds: int = 15,
+    key_delay_ms: int = 180,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Create a new company in TallyPrime and optionally configure F11/GST features.
+
+    Because TallyPrime's XML HTTP API (port 9000) does not support initializing a
+    new company database via <COMPANY ACTION="Create">, this tool supports two
+    zero-dependency local modes:
+      - mode="ui" (default): Activates the running TallyPrime window on Windows
+        via PowerShell Win32 + SendKeys (Alt+K -> C), fills the native Company
+        Creation screen, verifies creation via port 9000, and applies F11/GST
+        settings over XML HTTP.
+      - mode="clone": Headless folder clone from an existing blank template
+        company folder (template_company_number) in tally.ini's data_dir to the
+        next available numeric company folder code.
+    """
+    global SELECTED_COMPANY
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("'name' (Company Name) is required.")
+
+    mode_l = (mode or "ui").strip().lower()
+    if mode_l not in ("ui", "clone", "import_zip"):
+        raise ValueError("mode must be 'ui', 'clone', or 'import_zip'.")
+
+    fy_yyyymmdd = norm_date(financial_year_from) if financial_year_from else _default_indian_fy_start()
+    books_yyyymmdd = norm_date(books_from) if books_from else fy_yyyymmdd
+    if books_yyyymmdd < fy_yyyymmdd:
+        raise ValueError(
+            f"books_from ({books_yyyymmdd}) cannot be earlier than financial_year_from ({fy_yyyymmdd})."
+        )
+
+    gstin_clean = (gstin or "").strip().upper()
+    gstin_info = None
+    resolved_state = (state or "").strip()
+    if gstin_clean:
+        gstin_info = validate_gstin(gstin_clean)
+        if not gstin_info["valid"]:
+            raise ValueError(f"GSTIN checksum failed for '{gstin_clean}': {gstin_info}")
+        if (not resolved_state or resolved_state.lower() == "rajasthan") and gstin_info["state_name"] != "Unknown":
+            # If user didn't explicitly override state away from default, prefer GSTIN state
+            if not state or gstin_info["state_name"].lower() != "rajasthan":
+                resolved_state = gstin_info["state_name"]
+        enable_gst = True
+
+    ini = _read_tally_ini()
+    data_dir = ini["data_dir"]
+
+    # --- Mode: Import Company Data Archive (.zip, e.g. TallyPrime_Demo.zip or blank template zip) ---
+    if mode_l == "import_zip":
+        if not zip_path or not os.path.isfile(zip_path):
+            raise FileNotFoundError(f"Company archive zip not found: {zip_path}")
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            members = [m for m in zf.namelist() if not m.endswith("/")]
+            cmp_members = [
+                m for m in members
+                if os.path.basename(m).lower() in ("company.900", "company.1800")
+            ]
+            if not cmp_members:
+                raise ValueError(
+                    "Archive does not contain a valid Tally company file (Company.900 or Company.1800)."
+                )
+            src_prefix = os.path.dirname(cmp_members[0])
+            src_folder_name = os.path.basename(src_prefix) if src_prefix else ""
+            pref_width = len(src_folder_name) if src_folder_name.isdigit() else 0
+            new_code = _next_company_folder_number(data_dir, preferred_width=pref_width)
+            dst_dir = os.path.join(data_dir, new_code)
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "mode": "import_zip",
+                    "zip_path": zip_path,
+                    "archive_company_file": cmp_members[0],
+                    "target_company_number": new_code,
+                    "target_dir": dst_dir,
+                    "file_count": len(members),
+                    "set_as_default_startup": set_as_default_startup,
+                }
+            os.makedirs(dst_dir, exist_ok=False)
+            extracted = 0
+            for m in members:
+                if src_prefix and not m.startswith(src_prefix + "/"):
+                    continue
+                rel = m[len(src_prefix) + 1 :] if src_prefix else m
+                fname = os.path.basename(rel)
+                if not fname or "/" in rel or "\\" in rel or rel.startswith(".."):
+                    continue
+                with zf.open(m, "r") as src_f, open(os.path.join(dst_dir, fname), "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                extracted += 1
+        meta = _inspect_company_folder(dst_dir)
+        ini_res = _update_tally_ini_load(new_code) if set_as_default_startup else None
+        migration_note = (
+            " Note: this archive uses legacy .900 format; TallyPrime 6+/7.x will prompt to migrate it on first open."
+            if meta.get("data_format") == ".900"
+            else ""
+        )
+        return {
+            "created": True,
+            "mode": "import_zip",
+            "new_company_number": new_code,
+            "company_dir": dst_dir,
+            "files_extracted": extracted,
+            "company_metadata": meta,
+            "ini_update": ini_res,
+            "next_step": (
+                f"Installed company archive into folder {new_code} ({meta.get('name') or clean_name})."
+                f"{migration_note} Open it in TallyPrime (or restart if set_as_default_startup=True)."
+            ),
+        }
+
+    # --- Mode: Headless Template Clone ---
+    if mode_l == "clone":
+        tpl_code = re.sub(r"\D", "", str(template_company_number or ""))
+        if not tpl_code:
+            raise ValueError("template_company_number (e.g. '100001') is required when mode='clone'.")
+        src_dir = os.path.join(data_dir, tpl_code)
+        tpl_meta = _inspect_company_folder(src_dir) if os.path.isdir(src_dir) else None
+        new_code = _next_company_folder_number(data_dir, preferred_width=len(tpl_code))
+        dst_dir = os.path.join(data_dir, new_code)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "mode": "clone",
+                "name": clean_name,
+                "source_template_dir": src_dir,
+                "source_template_metadata": tpl_meta,
+                "target_company_number": new_code,
+                "target_dir": dst_dir,
+                "gstin_validation": gstin_info,
+                "set_as_default_startup": set_as_default_startup,
+            }
+        if not os.path.isdir(src_dir):
+            raise FileNotFoundError(f"Template company folder not found: {src_dir}")
+        if not tpl_meta["valid_tally_folder"]:
+            raise ValueError(
+                f"Folder {src_dir} is not a valid Tally company folder (missing Company.900 / Company.1800)."
+            )
+        if not tpl_meta["is_likely_blank_template"] and not allow_non_empty_template:
+            raise ValueError(
+                f"Template folder {tpl_code} ('{tpl_meta['name']}') already has {tpl_meta['tran_size_kb']} KB "
+                "of transactions (TranMgr). Use a blank template folder or pass allow_non_empty_template=True."
+            )
+        shutil.copytree(src_dir, dst_dir)
+        ini_res = _update_tally_ini_load(new_code) if set_as_default_startup else None
+        return {
+            "created": True,
+            "mode": "clone",
+            "name": clean_name,
+            "source_template_number": tpl_code,
+            "source_template_metadata": tpl_meta,
+            "new_company_number": new_code,
+            "company_dir": dst_dir,
+            "ini_update": ini_res,
+            "next_step": (
+                f"Cloned template {tpl_code} ({tpl_meta['data_format']}) -> {new_code}. Open company {new_code} "
+                "in TallyPrime (or restart TallyPrime if set_as_default_startup=True), then run "
+                "tally_configure_company_features to set profile/F11/GST details."
+            ),
+        }
+
+    # --- Mode: Native Windows UI Automation + Post-Create XML F11 Config ---
+    fy_ui = _fmt_tally_ui_date(fy_yyyymmdd)
+    books_ui = _fmt_tally_ui_date(books_yyyymmdd)
+    ps_script, ui_steps = _build_company_create_ps_script(
+        name=clean_name,
+        mailing_name=(mailing_name or "").strip() or clean_name,
+        address_lines=address_lines or [],
+        state=resolved_state,
+        country=(country or "India").strip(),
+        pincode=pincode,
+        telephone=telephone,
+        mobile=mobile,
+        fax=fax,
+        email=email,
+        website=website,
+        fy_ui_date=fy_ui,
+        books_ui_date=books_ui,
+        key_delay_ms=key_delay_ms,
+    )
+
+    f11_preview = tool_configure_company_features(
+        company=clean_name,
+        mailing_name=(mailing_name or "").strip(),
+        address_lines=address_lines,
+        state=resolved_state,
+        country=(country or "India").strip(),
+        pincode=pincode,
+        telephone=telephone,
+        mobile=mobile,
+        email=email,
+        website=website,
+        maintain_accounts=maintain_accounts,
+        enable_bill_wise=enable_bill_wise,
+        enable_cost_centres=enable_cost_centres,
+        enable_inventory=enable_inventory,
+        integrate_accounts_inventory=integrate_accounts_inventory,
+        enable_multi_godown=enable_multi_godown,
+        enable_gst=enable_gst,
+        gstin=gstin_clean,
+        gst_reg_type=gst_reg_type,
+        gst_applicable_from=fy_yyyymmdd,
+        dry_run=True,
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "mode": "ui",
+            "name": clean_name,
+            "financial_year_from": fy_yyyymmdd,
+            "books_from": books_yyyymmdd,
+            "state": resolved_state,
+            "gstin_validation": gstin_info,
+            "ui_steps": ui_steps,
+            "f11_xml_preview": f11_preview["xml"],
+        }
+
+    if os.name != "nt":
+        raise RuntimeError(
+            "tally_create_company (mode='ui') requires Windows with TallyPrime running on the desktop."
+        )
+
+    # Pre-flight: verify TallyPrime is reachable & company doesn't already exist
+    status_before = tool_check_connection()
+    for c in status_before.get("loaded_companies", []):
+        if c["name"].strip().lower() == clean_name.lower():
+            raise ValueError(
+                f"Company '{c['name']}' (#{c['company_number']}) is already loaded in TallyPrime."
+            )
+
+    before_folders = set()
+    if os.path.isdir(data_dir):
+        before_folders = {
+            e for e in os.listdir(data_dir)
+            if os.path.isdir(os.path.join(data_dir, e)) and e.isdigit()
+        }
+
+    # Execute zero-dependency PowerShell UI sequence
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        timeout=max(30, int(wait_seconds) + 20),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"TallyPrime UI automation failed (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+
+    # Poll port 9000 until the new company appears in loaded_companies
+    deadline = time.time() + max(5, int(wait_seconds))
+    created_rec = None
+    while time.time() < deadline:
+        time.sleep(1.2)
+        try:
+            st = tool_check_connection()
+            for c in st.get("loaded_companies", []):
+                if c["name"].strip().lower() == clean_name.lower():
+                    created_rec = c
+                    break
+            if created_rec:
+                break
+        except Exception:
+            continue
+
+    after_folders = set()
+    if os.path.isdir(data_dir):
+        after_folders = {
+            e for e in os.listdir(data_dir)
+            if os.path.isdir(os.path.join(data_dir, e)) and e.isdigit()
+        }
+    new_folders = sorted(after_folders - before_folders)
+    new_company_num = (
+        (created_rec.get("company_number") if created_rec else "")
+        or (new_folders[0] if new_folders else "")
+    )
+
+    if not created_rec:
+        return {
+            "created": False,
+            "verified": False,
+            "mode": "ui",
+            "name": clean_name,
+            "detected_new_folders": new_folders,
+            "warning": (
+                f"UI keystrokes were sent, but '{clean_name}' was not detected on port 9000 within {wait_seconds}s. "
+                "Check TallyPrime on screen (a modal prompt or F11 screen may still be open)."
+            ),
+        }
+
+    if select_after_create:
+        SELECTED_COMPANY = created_rec["name"]
+
+    ini_res = None
+    if set_as_default_startup and new_company_num:
+        ini_res = _update_tally_ini_load(new_company_num)
+
+    # Post-creation F11 + GST configuration via XML HTTP
+    f11_res = None
+    if (
+        enable_gst
+        or gstin_clean
+        or enable_cost_centres
+        or enable_multi_godown
+        or not enable_inventory
+        or not enable_bill_wise
+        or not integrate_accounts_inventory
+    ):
+        try:
+            f11_res = tool_configure_company_features(
+                company=created_rec["name"],
+                maintain_accounts=maintain_accounts,
+                enable_bill_wise=enable_bill_wise,
+                enable_cost_centres=enable_cost_centres,
+                enable_inventory=enable_inventory,
+                integrate_accounts_inventory=integrate_accounts_inventory,
+                enable_multi_godown=enable_multi_godown,
+                enable_gst=enable_gst,
+                gstin=gstin_clean,
+                gst_reg_type=gst_reg_type,
+                gst_applicable_from=fy_yyyymmdd,
+            )
+        except Exception as e:
+            f11_res = {"warning": f"Company created, but post-create F11 XML alter failed: {e}"}
+
+    return {
+        "created": True,
+        "verified": True,
+        "mode": "ui",
+        "company": created_rec,
+        "company_number": new_company_num,
+        "selected_mcp_company": SELECTED_COMPANY,
+        "gstin_validation": gstin_info,
+        "f11_configuration": f11_res,
+        "ini_update": ini_res,
     }
 
 
@@ -1534,7 +2370,7 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "tally_list_data_companies",
-        "description": "List all Tally company folders on disk (from tally.ini), default startup company, and currently loaded companies in TallyPrime.",
+        "description": "List all Tally company folders on disk (with offline Company.900/.1800 name, GUID, format, and size metadata), default startup company, and currently loaded companies in TallyPrime.",
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
@@ -1558,6 +2394,92 @@ TOOLS_SCHEMA = [
             "properties": {
                 "company_number": {"type": "string"},
                 "wait_seconds": {"type": "integer", "default": 15},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_get_company_details",
+        "description": "Read full live company profile (address, state, FY dates, contact info) and F11 feature flags (Accounts, Inventory, Bill-wise, GST, etc.) for a loaded TallyPrime company.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string", "description": "Optional target company name (defaults to active/selected company)"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tally_create_company",
+        "description": "Create a new company in TallyPrime (mode='ui' via zero-dependency Windows UI automation Alt+K -> C + live port 9000 verification + XML F11/GST setup; or mode='clone' for headless template folder cloning). Supports dry_run=True to preview steps & XML.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "New Company Name (required)"},
+                "mailing_name": {"type": "string", "description": "Optional mailing/print name (defaults to name)"},
+                "address_lines": {"type": "array", "items": {"type": "string"}, "description": "Optional address lines"},
+                "state": {"type": "string", "default": "Rajasthan", "description": "Indian State name (auto-derived if gstin is provided)"},
+                "country": {"type": "string", "default": "India"},
+                "pincode": {"type": "string"},
+                "telephone": {"type": "string"},
+                "mobile": {"type": "string"},
+                "fax": {"type": "string"},
+                "email": {"type": "string"},
+                "website": {"type": "string"},
+                "financial_year_from": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD (defaults to current Indian FY April 1)"},
+                "books_from": {"type": "string", "description": "YYYY-MM-DD or YYYYMMDD (defaults to financial_year_from)"},
+                "enable_gst": {"type": "boolean", "default": False},
+                "gstin": {"type": "string", "description": "Optional 15-character Indian GSTIN (validated via Modulo-36)"},
+                "gst_reg_type": {"type": "string", "default": "Regular"},
+                "maintain_accounts": {"type": "boolean", "default": True},
+                "enable_bill_wise": {"type": "boolean", "default": True},
+                "enable_inventory": {"type": "boolean", "default": True},
+                "integrate_accounts_inventory": {"type": "boolean", "default": True},
+                "enable_cost_centres": {"type": "boolean", "default": False},
+                "enable_multi_godown": {"type": "boolean", "default": False},
+                "mode": {"type": "string", "enum": ["ui", "clone", "import_zip"], "default": "ui"},
+                "template_company_number": {"type": "string", "description": "Required for mode='clone': numeric folder code of blank template company"},
+                "zip_path": {"type": "string", "description": "Required for mode='import_zip': path to Tally company .zip archive (e.g. TallyPrime_Demo.zip)"},
+                "allow_non_empty_template": {"type": "boolean", "default": False, "description": "Set True to allow cloning a template folder that already contains transactions"},
+                "select_after_create": {"type": "boolean", "default": True},
+                "set_as_default_startup": {"type": "boolean", "default": False},
+                "wait_seconds": {"type": "integer", "default": 15},
+                "key_delay_ms": {"type": "integer", "default": 180},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "tally_configure_company_features",
+        "description": "Configure an existing TallyPrime company's profile and F11 Features (Accounts, Inventory, Bill-wise, Cost Centres, Multi-Godown, Invoicing, Zero-Valued, Multi-Currency, GST & GSTIN) 100% over XML HTTP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string", "description": "Target company name (defaults to active/selected company)"},
+                "mailing_name": {"type": "string"},
+                "address_lines": {"type": "array", "items": {"type": "string"}},
+                "state": {"type": "string"},
+                "country": {"type": "string"},
+                "pincode": {"type": "string"},
+                "telephone": {"type": "string"},
+                "mobile": {"type": "string"},
+                "email": {"type": "string"},
+                "website": {"type": "string"},
+                "maintain_accounts": {"type": "boolean"},
+                "enable_bill_wise": {"type": "boolean"},
+                "enable_cost_centres": {"type": "boolean"},
+                "enable_inventory": {"type": "boolean"},
+                "integrate_accounts_inventory": {"type": "boolean"},
+                "enable_multi_godown": {"type": "boolean"},
+                "enable_invoicing": {"type": "boolean"},
+                "enable_zero_valued": {"type": "boolean"},
+                "enable_multi_currency": {"type": "boolean"},
+                "enable_gst": {"type": "boolean"},
+                "gstin": {"type": "string"},
+                "gst_reg_type": {"type": "string", "default": "Regular"},
+                "gst_applicable_from": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
             },
             "required": [],
         },
@@ -1797,6 +2719,9 @@ TOOL_HANDLERS = {
     "tally_list_data_companies": lambda args: tool_list_data_companies(),
     "tally_select_company": lambda args: tool_select_company(**args),
     "tally_launch": lambda args: tool_launch(**args),
+    "tally_get_company_details": lambda args: tool_get_company_details(**args),
+    "tally_create_company": lambda args: tool_create_company(**args),
+    "tally_configure_company_features": lambda args: tool_configure_company_features(**args),
     "tally_validate_gstin": lambda args: validate_gstin(args["gstin"]),
     "tally_list_ledgers": lambda args: tool_list_ledgers(**args),
     "tally_get_stock_items": lambda args: tool_get_stock_items(**args),
@@ -1905,6 +2830,39 @@ def run_cli(argv: list) -> None:
     elif cmd == "launch":
         code = argv[1] if len(argv) >= 2 and argv[1].isdigit() else ""
         print(json.dumps(tool_launch(company_number=code), indent=2))
+    elif cmd == "company-info":
+        cname = argv[1] if len(argv) >= 2 else ""
+        print(json.dumps(tool_get_company_details(company=cname), indent=2))
+    elif cmd == "create-company" and len(argv) >= 2:
+        cname = argv[1]
+        opts = {}
+        i = 2
+        while i < len(argv):
+            a = argv[i]
+            if a == "--dry-run":
+                opts["dry_run"] = True
+            elif a == "--default":
+                opts["set_as_default_startup"] = True
+            elif a == "--enable-gst":
+                opts["enable_gst"] = True
+            elif a in ("--state", "--fy", "--books", "--gstin", "--mode", "--template", "--zip", "--email", "--mobile", "--pincode") and i + 1 < len(argv):
+                val = argv[i + 1]
+                key_map = {
+                    "--state": "state",
+                    "--fy": "financial_year_from",
+                    "--books": "books_from",
+                    "--gstin": "gstin",
+                    "--mode": "mode",
+                    "--template": "template_company_number",
+                    "--zip": "zip_path",
+                    "--email": "email",
+                    "--mobile": "mobile",
+                    "--pincode": "pincode",
+                }
+                opts[key_map[a]] = val
+                i += 1
+            i += 1
+        print(json.dumps(tool_create_company(name=cname, **opts), indent=2))
     elif cmd == "validate-gstin" and len(argv) >= 2:
         print(json.dumps(validate_gstin(argv[1]), indent=2))
     elif cmd == "vouchers":
@@ -1920,7 +2878,7 @@ def run_cli(argv: list) -> None:
         td = argv[2] if len(argv) >= 3 else "20261130"
         print(json.dumps(tool_get_gst_summary(from_date=fd, to_date=td), indent=2))
     else:
-        print("Usage: python tally_mcp_server.py --cli [status|companies|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|stock [search]|gst [from] [to]|validate-gstin <GSTIN>]")
+        print("Usage: python tally_mcp_server.py --cli [status|companies|company-info [name]|create-company <name> [--state S] [--fy YYYY-MM-DD] [--gstin G] [--mode ui|clone] [--template CODE] [--dry-run] [--default]|select <name|code> [--default]|launch [code]|vouchers|ledgers [group]|stock [search]|gst [from] [to]|validate-gstin <GSTIN>]")
 
 
 if __name__ == "__main__":
