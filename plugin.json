@@ -1,13 +1,14 @@
 {
   "name": "tally-ops",
   "displayName": "TallyPrime Local Operations",
-  "description": "Zero-dependency local TallyPrime MCP server (35 tools) with GST Classification & Stock Group hierarchy, UQC-enabled Stock Items, strict GSTIN/State/Place-of-Supply voucher guards, company creation, cold zip backups, GSTR-2B local reconciler, GSTR-1 vs 3B mismatch & batch uncertain-voucher fixer, Rule 88A ITC set-off, Receivables/Payables ageing, Ledger Statement & P&L/Balance Sheet summaries, multi-company OCR, JSONL audit trail, and beginner-model-friendly accounting skills.",
+  "description": "Zero-dependency local TallyPrime MCP server (43 tools) with Automatic Crash-Proof Settings Snapshot & 1-Click Crash Recovery (restores Tally.cfg before relaunch + F11 & Voucher Types), Company Settings Profiles, CA-style Monthly GST Closing & Bank Payment, Smart Journal Auto-Narration, Month-End Recurring Due Generator, 1-click CA/ICAI/Income-Tax compliance audit, GST Classification & Stock Group hierarchy, UQC Stock Items, GSTR-2B reconciler, GSTR-1 vs 3B fixer, cold zip backups, multi-company OCR, and model-friendly skills.",
   "suggestedPrompts": [
-    "Check TallyPrime connection and list loaded companies",
-    "Create a reusable GST Classification, Stock Group, and Stock Item with UQC",
-    "Take a cold zip backup of the active Tally company before bulk edits",
-    "Reconcile my downloaded GSTR-2B JSON/CSV against Tally Purchase Register",
-    "Audit GSTR-1 vs GSTR-3B mismatches and batch-fix Uncertain Transactions",
-    "Show Receivables ageing, Trial Balance, and P&L / Balance Sheet summary"
-  ]
+    "Recover TallyPrime after a crash (restore Tally.cfg, relaunch Tally, and re-apply F11 & Sales Bank/Print settings)",
+    "Save a reusable Company Settings Profile (F11 features, Sales invoice bank & print settings, Tally.cfg)",
+    "Close monthly GST ledgers: set off Input ITC under Rule 88A, transfer balance to GST Payable, and post Bank PMT-06 payment",
+    "Preview and post month-end recurring Due Journals (Salary, Rent, Utilities) from last month",
+    "Run a full CA & ICAI compliance audit (Negative Cash, 40A(3), 269ST, MSME 43B(h), TDS, duplicate bills)",
+    "Reconcile my downloaded GSTR-2B JSON/CSV against Tally Purchase Register"
+  ],
+  "version": "3.2.0"
 }

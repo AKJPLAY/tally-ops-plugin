@@ -210,7 +210,7 @@ class TestCompanyTools(unittest.TestCase):
 
     def test_mcp_registry_and_stdio_tools_list(self):
         names = {t["name"] for t in srv.TOOLS_SCHEMA}
-        self.assertEqual(len(srv.TOOLS_SCHEMA), 35)
+        self.assertEqual(len(srv.TOOLS_SCHEMA), 54)
         self.assertEqual(names, set(srv.TOOL_HANDLERS.keys()))
         for expected in (
             "tally_get_company_details",
@@ -239,8 +239,8 @@ class TestCompanyTools(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         responses = [json.loads(line) for line in proc.stdout.strip().splitlines()]
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "2.4.0")
-        self.assertEqual(len(responses[1]["result"]["tools"]), 35)
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "3.2.0")
+        self.assertEqual(len(responses[1]["result"]["tools"]), 54)
 
 
 if __name__ == "__main__":
