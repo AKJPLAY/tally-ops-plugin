@@ -1905,6 +1905,8 @@ def _build_purchase_voucher_xml(
     <VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>
     <REFERENCE>{ref_esc}</REFERENCE>
     <REFERENCEDATE>{ref_dt}</REFERENCEDATE>
+    {f"<ORIGININVOICENUMBER>{ref_esc}</ORIGININVOICENUMBER>" if ref_esc else ""}
+    {f"<ORIGININVOICEDATE>{ref_dt}</ORIGININVOICEDATE>" if ref_esc else ""}
     <PARTYLEDGERNAME>{party_esc}</PARTYLEDGERNAME>
     <COUNTRYOFRESIDENCE>{xml_escape(ctry_clean)}</COUNTRYOFRESIDENCE>
     {f"<STATENAME>{xml_escape(st_clean)}</STATENAME>" if st_clean else ""}
