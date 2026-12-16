@@ -1,12 +1,19 @@
 {
   "mcpServers": {
     "tally-local": {
-      "command": "py",
+      "command": "python",
       "args": [
         "-3",
         "-c",
         "import os, runpy; runpy.run_path(os.path.expanduser('~/.gemini/config/plugins/tally-ops/server/tally_mcp_server.py'), run_name='__main__')"
       ]
+    },
+    "windows-ui-local": {
+      "command": "D:\\Auto PC Runner\\dexter\\.venv\\Scripts\\python.exe",
+      "args": [
+        "C:\\tally-ops-plugin\\server\\windows_ui_mcp_server.py"
+      ],
+      "timeout": 30000
     }
   }
 }
