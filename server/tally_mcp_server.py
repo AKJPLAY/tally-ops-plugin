@@ -25,8 +25,151 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
+from pathlib import Path
 
 SERVER_VERSION = "3.2.0"
+
+# Sirf inhi folders ka access milega (apne exact paths yahan dalein)
+ALLOWED_DIRS = [
+    (Path.home() / "Downloads").resolve(),
+    Path(r"D:\\").resolve(),
+    Path(r"\\DESKTOP-AUKP8Q0\Desktop"),
+    Path(r"\\Pradeep\pradeep pc"),
+]
+
+MAX_DOC_CHARS = 15000  # Response bahut bada na ho isliye limit
+
+
+def _resolve_safe_path(user_path: str) -> Path:
+    raw_norm = os.path.normcase(os.path.normpath(user_path))
+    for base in ALLOWED_DIRS:
+        base_str = os.path.normcase(os.path.normpath(str(base)))
+        if raw_norm == base_str or raw_norm.startswith(base_str.rstrip("\\") + "\\"):
+            return Path(user_path)
+    target = Path(user_path).resolve()
+    for base in ALLOWED_DIRS:
+        if target == base or base in target.parents:
+            return target
+    raise ValueError(f"Access denied: '{user_path}' allowed folders ke bahar hai.")
+
+
+def list_allowed_files(folder_path: str = "", pattern: str = "*") -> dict:
+    if not folder_path:
+        return {
+            "allowed_folders": [str(d) for d in ALLOWED_DIRS if d.exists()],
+            "hint": "Kisi folder ke andar ki files dekhne ke liye uska path folder_path mein bhejein."
+        }
+    target = _resolve_safe_path(folder_path)
+    if not target.is_dir():
+        return {"error": "Yeh valid folder nahi hai."}
+
+    items = []
+    for p in sorted(target.glob(pattern))[:100]:
+        items.append({
+            "name": p.name,
+            "path": str(p),
+            "type": "folder" if p.is_dir() else "file",
+            "size_kb": round(p.stat().st_size / 1024, 2) if p.is_file() else None,
+        })
+    return {"folder": str(target), "count": len(items), "items": items}
+
+
+def _ocr_with_rapidocr(target: Path) -> str:
+    """Scanned PDF ya image ko locally tool_extract_bill_local / RapidOCR se scan karta hai."""
+    if "tool_extract_bill_local" in globals():
+        try:
+            res = tool_extract_bill_local(file_path=str(target), prepare_fallback_image=False)
+            if isinstance(res, dict):
+                return json.dumps(res, ensure_ascii=False, indent=2)
+            return str(res)
+        except Exception:
+            pass
+
+    from rapidocr_onnxruntime import RapidOCR
+    ocr = RapidOCR()
+
+    if target.suffix.lower() == ".pdf":
+        import fitz  # PyMuPDF
+        doc = fitz.open(str(target))
+        pages_text = []
+        for idx, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=200)
+            result, _ = ocr(pix.tobytes("png"))
+            lines = [item[1] for item in (result or [])]
+            pages_text.append(f"--- Page {idx + 1} ---\n" + "\n".join(lines))
+        return "\n".join(pages_text)
+
+    result, _ = ocr(str(target))
+    return "\n".join(item[1] for item in (result or []))
+
+
+def read_allowed_document(file_path: str) -> dict:
+    target = _resolve_safe_path(file_path)
+    if not target.is_file():
+        return {"error": "File nahi mili."}
+
+    ext = target.suffix.lower()
+    text = ""
+    method = "direct"
+
+    if ext in (".txt", ".md", ".csv", ".json", ".xml", ".log"):
+        text = target.read_text(encoding="utf-8", errors="replace")
+
+    elif ext == ".pdf":
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(str(target))
+            text = "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+        except Exception:
+            text = ""
+
+        if len(text) < 40:
+            try:
+                text = _ocr_with_rapidocr(target)
+                method = "ocr_fallback"
+            except Exception as e:
+                return {"error": f"Scanned PDF OCR error: {e}"}
+
+    elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+        try:
+            text = _ocr_with_rapidocr(target)
+            method = "ocr_image"
+        except Exception as e:
+            return {"error": f"Image OCR error: {e}"}
+
+    elif ext == ".docx":
+        try:
+            import docx
+            doc = docx.Document(str(target))
+            text = "\n".join(p.text for p in doc.paragraphs)
+        except Exception as e:
+            return {"error": f"DOCX read error (check python-docx installed): {e}"}
+
+    elif ext in (".xlsx", ".xls"):
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(str(target), data_only=True, read_only=True)
+            lines = []
+            for sheet in wb.sheetnames[:3]:
+                ws = wb[sheet]
+                lines.append(f"--- Sheet: {sheet} ---")
+                for row in list(ws.iter_rows(values_only=True))[:100]:
+                    if any(cell is not None for cell in row):
+                        lines.append(" | ".join("" if c is None else str(c) for c in row))
+            text = "\n".join(lines)
+        except Exception as e:
+            return {"error": f"Excel read error (check openpyxl installed): {e}"}
+
+    else:
+        return {"error": f"Unsupported file type: {ext}"}
+
+    truncated = len(text) > MAX_DOC_CHARS
+    return {
+        "file": str(target),
+        "method": method,
+        "truncated": truncated,
+        "content": text[:MAX_DOC_CHARS],
+    }
 
 
 def _load_local_env() -> None:
@@ -1811,7 +1954,7 @@ def _build_purchase_voucher_xml(
     date: str,
     party_name: str,
     invoice_no: str,
-    taxable_amount: float,
+    taxable_amount: float = 0.0,
     purchase_ledger: str = "Purchases (Manual Register)",
     cgst_amount: float = 0.0,
     sgst_amount: float = 0.0,
@@ -1828,7 +1971,112 @@ def _build_purchase_voucher_xml(
     place_of_supply: str = "",
     country: str = "India",
     gst_reg_type: str = "",
+    items: list = None,
+    extra_ledgers: list = None,
+    tax_entries: list = None,
 ) -> str:
+    if items:
+        dt = norm_date(date)
+        ref_dt = norm_date(invoice_date) if invoice_date else dt
+        party_esc = xml_escape(party_name.strip())
+        ref_esc = xml_escape(invoice_no.strip())
+        nar_esc = xml_escape((narration or f"Inv {invoice_no}").strip())
+        inv_blocks = []
+        items_sum = 0.0
+        for it in items:
+            sname = str(it.get("stock_item") or it.get("name") or "").strip()
+            qty = float(it.get("qty") or 0)
+            unit = str(it.get("unit") or "Nos").strip()
+            rate = float(it.get("rate") or 0)
+            amt = float(it.get("amount") or round(qty * rate, 2))
+            p_led = str(it.get("purchase_ledger") or purchase_ledger).strip()
+            descs = it.get("descriptions") or ([] if not it.get("description") else [it.get("description")])
+            items_sum += amt
+            desc_xml = ""
+            if descs:
+                dlines = "".join(f"<BASICUSERDESCRIPTION>{xml_escape(str(d))}</BASICUSERDESCRIPTION>" for d in descs if str(d).strip())
+                if dlines:
+                    desc_xml = f'<BASICUSERDESCRIPTION.LIST TYPE="String">{dlines}</BASICUSERDESCRIPTION.LIST>'
+            qty_xml = ""
+            if qty > 0:
+                q_str = f"{qty:g} {xml_escape(unit)}"
+                r_str = f"{rate:.2f}/{xml_escape(unit)}"
+                qty_xml = f"<RATE>{r_str}</RATE><ACTUALQTY>{q_str}</ACTUALQTY><BILLEDQTY>{q_str}</BILLEDQTY>"
+            inv_blocks.append(f"""<ALLINVENTORYENTRIES.LIST>
+          {desc_xml}
+          <STOCKITEMNAME>{xml_escape(sname)}</STOCKITEMNAME>
+          <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+          <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>
+          <ISAUTONEGATE>No</ISAUTONEGATE>
+          {qty_xml}
+          <AMOUNT>{fmt_amt(-abs(amt))}</AMOUNT>
+          <ACCOUNTINGALLOCATIONS.LIST>
+            <LEDGERNAME>{xml_escape(p_led)}</LEDGERNAME>
+            <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+            <AMOUNT>{fmt_amt(-abs(amt))}</AMOUNT>
+          </ACCOUNTINGALLOCATIONS.LIST>
+        </ALLINVENTORYENTRIES.LIST>""")
+
+        extra_sum = sum(float(e.get("amount") or 0) for e in (extra_ledgers or []))
+        tax_sum = sum(float(t.get("amount") or 0) for t in tax_entries) if tax_entries else (cgst_amount + sgst_amount + igst_amount)
+        total_party_cr = round(items_sum + extra_sum + tax_sum + round_off, 2)
+
+        led_blocks = [f"""<LEDGERENTRIES.LIST>
+          <LEDGERNAME>{party_esc}</LEDGERNAME>
+          <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+          <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+          <AMOUNT>{fmt_amt(total_party_cr)}</AMOUNT>
+          <BILLALLOCATIONS.LIST>
+            <NAME>{ref_esc or dt}</NAME>
+            <BILLTYPE>New Ref</BILLTYPE>
+            <AMOUNT>{fmt_amt(total_party_cr)}</AMOUNT>
+          </BILLALLOCATIONS.LIST>
+        </LEDGERENTRIES.LIST>"""]
+        for ex in (extra_ledgers or []):
+            eamt = float(ex.get("amount") or 0)
+            if eamt:
+                led_blocks.append(
+                    f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(str(ex.get('ledger') or ''))}</LEDGERNAME>"
+                    f"<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(-abs(eamt))}</AMOUNT></LEDGERENTRIES.LIST>"
+                )
+        if tax_entries:
+            for tx in tax_entries:
+                tamt = float(tx.get("amount") or 0)
+                if tamt:
+                    led_blocks.append(
+                        f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(str(tx.get('ledger') or ''))}</LEDGERNAME>"
+                        f"<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(-abs(tamt))}</AMOUNT></LEDGERENTRIES.LIST>"
+                    )
+        else:
+            for lname, lamt in [(cgst_ledger, cgst_amount), (sgst_ledger, sgst_amount), (igst_ledger, igst_amount)]:
+                if lamt:
+                    led_blocks.append(
+                        f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(lname)}</LEDGERNAME>"
+                        f"<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(-abs(lamt))}</AMOUNT></LEDGERENTRIES.LIST>"
+                    )
+        if round_off:
+            ro_amt = -round_off
+            led_blocks.append(
+                f"<LEDGERENTRIES.LIST><LEDGERNAME>{xml_escape(round_off_ledger)}</LEDGERNAME>"
+                f"<ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>{fmt_amt(ro_amt)}</AMOUNT></LEDGERENTRIES.LIST>"
+            )
+
+        return f"""<TALLYMESSAGE xmlns:UDF="TallyUDF">
+  <VOUCHER VCHTYPE="Purchase" ACTION="Create" OBJVIEW="Invoice Voucher View">
+    <DATE>{dt}</DATE>
+    <REFERENCEDATE>{ref_dt}</REFERENCEDATE>
+    <VOUCHERTYPENAME>Purchase</VOUCHERTYPENAME>
+    <REFERENCE>{ref_esc}</REFERENCE>
+    <ORIGININVOICENUMBER>{ref_esc}</ORIGININVOICENUMBER>
+    <PARTYLEDGERNAME>{party_esc}</PARTYLEDGERNAME>
+    <PERSISTEDVIEW>Invoice Voucher View</PERSISTEDVIEW>
+    <ISINVOICE>Yes</ISINVOICE>
+    <NARRATION>{nar_esc}</NARRATION>
+    {"".join(inv_blocks)}
+    {"".join(led_blocks)}
+  </VOUCHER>
+</TALLYMESSAGE>"""
+
     if abs(float(igst_amount or 0.0)) > 0.001 and (
         abs(float(cgst_amount or 0.0)) > 0.001 or abs(float(sgst_amount or 0.0)) > 0.001
     ):
@@ -7304,7 +7552,140 @@ def tool_get_tool_format_guide(tool_name: str = "") -> dict:
     }
 
 
+def _wa_http_get(path: str, timeout: int = 10) -> dict:
+    base = os.environ.get("WHATSAPP_BRIDGE_URL", "http://127.0.0.1:8765").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{base}{path}", timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": f"WhatsApp Bridge ({base}) unreachable: {e}. Run Start_WhatsApp_Bridge.bat."}
+
+
+def _wa_http_post(path: str, payload: dict, timeout: int = 15) -> dict:
+    base = os.environ.get("WHATSAPP_BRIDGE_URL", "http://127.0.0.1:8765").rstrip("/")
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": f"WhatsApp Bridge ({base}) unreachable: {e}. Run Start_WhatsApp_Bridge.bat."}
+
+
+def _wa_run_cmd(account: str, action: str, params: dict, timeout_sec: int = 35) -> dict:
+    enq = _wa_http_post("/commands/enqueue", {
+        "account_label": account,
+        "action": action,
+        "params": params,
+    })
+    if not enq.get("id"):
+        return enq
+    cmd_id = enq["id"]
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        time.sleep(1.0)
+        st = _wa_http_get(f"/commands/status?id={urllib.parse.quote(str(cmd_id))}")
+        if st.get("status") in ("done", "error") or not st.get("ok", True):
+            return st
+    return {"ok": False, "id": cmd_id, "status": "timeout", "error": "Timed out waiting for Chrome extension"}
+
+
+def whatsapp_bridge_clients() -> dict:
+    return _wa_http_get("/health")
+
+
+def whatsapp_list_chats(account: str = "Amit", limit: int = 30) -> dict:
+    return _wa_run_cmd(account, "list_chats", {})
+
+
+def whatsapp_read_chat(chat: str, account: str = "Amit", limit: int = 20, include_images: bool = False) -> dict:
+    return _wa_run_cmd(account, "read_chat", {"chat_name": chat, "limit": limit, "include_images": include_images}, timeout_sec=45)
+
+
+def whatsapp_send_message(chat: str, text: str, account: str = "Amit") -> dict:
+    return _wa_run_cmd(account, "send_message", {"chat_name": chat, "text": text}, timeout_sec=30)
+
+
 TOOLS_SCHEMA = [
+    {
+        "name": "whatsapp_bridge_clients",
+        "description": "Check connected WhatsApp Web Chrome extensions on the local WhatsApp <-> Tally Bridge (http://127.0.0.1:8765).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "whatsapp_list_chats",
+        "description": "List recent WhatsApp Web chats/groups via the local Chrome extension bridge.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account": {"type": "string", "default": "Amit", "description": "Connected Chrome extension account label (default: Amit)."},
+                "limit": {"type": "integer", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "whatsapp_read_chat",
+        "description": "Open and read latest messages from any WhatsApp Web chat or group via the local Chrome extension bridge.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chat": {"type": "string", "description": "Exact or partial WhatsApp chat/group name."},
+                "account": {"type": "string", "default": "Amit"},
+                "limit": {"type": "integer", "default": 20},
+                "include_images": {"type": "boolean", "default": False},
+            },
+            "required": ["chat"],
+        },
+    },
+    {
+        "name": "whatsapp_send_message",
+        "description": "Send a WhatsApp reply message to a chat or group via the local Chrome extension bridge.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chat": {"type": "string", "description": "Exact or partial WhatsApp chat/group name."},
+                "text": {"type": "string", "description": "Message text to send."},
+                "account": {"type": "string", "default": "Amit"},
+            },
+            "required": ["chat", "text"],
+        },
+    },
+    {
+        "name": "list_allowed_files",
+        "description": "List allowed document folders or files inside an allowed folder on the local PC.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "folder_path": {
+                    "type": "string",
+                    "description": "Full folder path inside allowed directories. Leave empty to list allowed root folders."
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "Optional glob filter like '*.pdf' or '*.xlsx' (default '*')."
+                }
+            }
+        }
+    },
+    {
+        "name": "read_allowed_document",
+        "description": "Read text content of a document (.pdf, .docx, .xlsx, .csv, .txt, .json) from an allowed local folder.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {
+                    "type": "string",
+                    "description": "Exact full path of the file inside an allowed folder."
+                }
+            },
+            "required": ["file_path"]
+        }
+    },
     {
         "name": "tally_check_connection",
         "description": "Check live TallyPrime connection on localhost:9000 and return active company, FY dates, and ledger count. 100% local.",
@@ -7532,15 +7913,30 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "tally_post_purchase_voucher",
-        "description": "Post a Purchase voucher (GST or Non-GST) into TallyPrime in Accounting Voucher mode.",
+        "description": "Post a Purchase voucher (GST or Non-GST) into TallyPrime in Item-Wise Invoice Voucher View (when items[] is provided) or Accounting Voucher mode.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "date": {"type": "string"},
                 "party_name": {"type": "string"},
                 "invoice_no": {"type": "string"},
-                "taxable_amount": {"type": "number"},
+                "taxable_amount": {"type": "number", "default": 0},
                 "purchase_ledger": {"type": "string", "default": "Purchases (Manual Register)"},
+                "items": {
+                    "type": "array",
+                    "description": "Optional list of stock items for Item-Wise Invoice Voucher View: [{stock_item, qty, unit, rate, amount, purchase_ledger, descriptions}]",
+                    "items": {"type": "object"},
+                },
+                "extra_ledgers": {
+                    "type": "array",
+                    "description": "Optional extra expense ledgers (e.g. Freight/Loading): [{ledger, amount}]",
+                    "items": {"type": "object"},
+                },
+                "tax_entries": {
+                    "type": "array",
+                    "description": "Optional multi-rate tax entries: [{ledger, amount}]",
+                    "items": {"type": "object"},
+                },
                 "cgst_amount": {"type": "number", "default": 0},
                 "sgst_amount": {"type": "number", "default": 0},
                 "igst_amount": {"type": "number", "default": 0},
@@ -7558,7 +7954,7 @@ TOOLS_SCHEMA = [
                 "gst_reg_type": {"type": "string", "enum": ["Regular", "Composition", "Unregistered/Consumer"]},
                 "company": {"type": "string"},
             },
-            "required": ["date", "party_name", "invoice_no", "taxable_amount"],
+            "required": ["date", "party_name", "invoice_no"],
         },
     },
     {
@@ -8313,6 +8709,12 @@ def tool_extract_bill_local(file_path: str, prepare_fallback_image: bool = True)
 
 
 TOOL_HANDLERS = {
+    "whatsapp_bridge_clients": lambda args: whatsapp_bridge_clients(),
+    "whatsapp_list_chats": lambda args: whatsapp_list_chats(**args),
+    "whatsapp_read_chat": lambda args: whatsapp_read_chat(**args),
+    "whatsapp_send_message": lambda args: whatsapp_send_message(**args),
+    "list_allowed_files": lambda args: list_allowed_files(**args),
+    "read_allowed_document": lambda args: read_allowed_document(**args),
     "tally_check_connection": lambda args: tool_check_connection(),
     "tally_list_data_companies": lambda args: tool_list_data_companies(),
     "tally_select_company": lambda args: tool_select_company(**args),
