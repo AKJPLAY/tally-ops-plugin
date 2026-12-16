@@ -7611,7 +7611,121 @@ def whatsapp_send_message(chat: str, text: str, account: str = "Amit") -> dict:
     return _wa_run_cmd(account, "send_message", {"chat_name": chat, "text": text}, timeout_sec=30)
 
 
+def _win_ui_call(func_name: str, **kwargs):
+    """Delegate Windows UI automation to windows_ui_mcp_server.py via Dexter venv (or current Python)."""
+    venv_py = r"D:\Auto PC Runner\dexter\.venv\Scripts\python.exe"
+    py_exe = venv_py if os.path.exists(venv_py) else sys.executable
+    srv_dir = os.path.dirname(os.path.abspath(__file__))
+    code = (
+        f"import sys, json; sys.path.insert(0, {srv_dir!r}); "
+        f"import windows_ui_mcp_server as w; "
+        f"args = json.loads(sys.stdin.read()); "
+        f"res = getattr(w, {func_name!r})(**args); "
+        f"print(json.dumps(res, ensure_ascii=False))"
+    )
+    proc = subprocess.run(
+        [py_exe, "-c", code],
+        input=json.dumps(kwargs, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:400]}
+    out = (proc.stdout or "").strip()
+    return json.loads(out) if out else {"ok": True}
+
+
 TOOLS_SCHEMA = [
+    {
+        "name": "win_list_windows",
+        "description": "List visible Windows applications with their hwnd, title, and bounding rect.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"filter_text": {"type": "string", "default": ""}},
+        },
+    },
+    {
+        "name": "win_focus_window",
+        "description": "Bring a window to the foreground (and optionally maximize it).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hwnd": {"type": "integer"},
+                "maximize": {"type": "boolean", "default": False},
+            },
+            "required": ["hwnd"],
+        },
+    },
+    {
+        "name": "win_capture_screen",
+        "description": "Capture the full screen (optionally focusing a window first) and save as JPEG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {"type": "string"},
+                "hwnd": {"type": "integer"},
+                "maximize": {"type": "boolean", "default": False},
+            },
+            "required": ["output_path"],
+        },
+    },
+    {
+        "name": "win_click",
+        "description": "Click or double-click at physical screen coordinates (x, y).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "clicks": {"type": "integer", "default": 1},
+                "delay_sec": {"type": "number", "default": 0.2},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "win_type",
+        "description": "Type Unicode text (optionally clicking (x, y) and clearing with Ctrl+A + Backspace first).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "clear_first": {"type": "boolean", "default": False},
+                "press_enter": {"type": "boolean", "default": False},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "win_key",
+        "description": "Press a named key (enter, tab, esc, up, down, left, right, home, end, pageup, pagedown, backspace, delete) or single letter with ctrl=True.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_name": {"type": "string"},
+                "ctrl": {"type": "boolean", "default": False},
+                "repeat": {"type": "integer", "default": 1},
+            },
+            "required": ["key_name"],
+        },
+    },
+    {
+        "name": "win_scroll",
+        "description": "Scroll mouse wheel at (x, y). Negative delta scrolls down, positive scrolls up.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "delta": {"type": "integer", "default": -360},
+                "steps": {"type": "integer", "default": 1},
+            },
+            "required": ["x", "y"],
+        },
+    },
     {
         "name": "whatsapp_bridge_clients",
         "description": "Check connected WhatsApp Web Chrome extensions on the local WhatsApp <-> Tally Bridge (http://127.0.0.1:8765).",
@@ -8709,6 +8823,13 @@ def tool_extract_bill_local(file_path: str, prepare_fallback_image: bool = True)
 
 
 TOOL_HANDLERS = {
+    "win_list_windows": lambda args: _win_ui_call("win_list_windows", **args),
+    "win_focus_window": lambda args: _win_ui_call("win_focus_window", **args),
+    "win_capture_screen": lambda args: _win_ui_call("win_capture_screen", **args),
+    "win_click": lambda args: _win_ui_call("win_click", **args),
+    "win_type": lambda args: _win_ui_call("win_type", **args),
+    "win_key": lambda args: _win_ui_call("win_key", **args),
+    "win_scroll": lambda args: _win_ui_call("win_scroll", **args),
     "whatsapp_bridge_clients": lambda args: whatsapp_bridge_clients(),
     "whatsapp_list_chats": lambda args: whatsapp_list_chats(**args),
     "whatsapp_read_chat": lambda args: whatsapp_read_chat(**args),
